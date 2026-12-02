@@ -25,6 +25,7 @@ import { parseScenario } from '../engine/scenario.mjs';
 import { runActualFlow } from '../engine/flow-runner.mjs';
 import { renderReport } from './report.mjs';
 import { resolveProviders, missingKeyRoles } from './config.mjs';
+import { READ_ONLY_RULE } from '../engine/browser-context.mjs';
 
 /**
  * Reverse-compile an engine { scenario, overlay } pair back into the authored
@@ -87,7 +88,13 @@ function replayCommand(outPath, values, browser) {
     args.push('--device', device);
   }
   if (browser?.storageState) args.push('--storage-state', browser.storageState);
-  for (const pattern of browser?.block || []) args.push(`--block=${pattern}`);
+  // The policy is replayed as the user gave it: --read-only and --allow-origin, not their derived rules.
+  for (const pattern of browser?.block || []) {
+    if (typeof pattern !== 'string' || (browser.readOnly && pattern === READ_ONLY_RULE)) continue;
+    args.push(`--block=${pattern}`);
+  }
+  if (browser?.readOnly) args.push('--read-only');
+  for (const origin of browser?.allowOrigin || []) args.push('--allow-origin', origin);
   return `simman ${args.map(shellQuote).join(' ')}`;
 }
 
