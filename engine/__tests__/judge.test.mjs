@@ -381,9 +381,19 @@ test('[SEC MOD-5] control, bidirectional, zero-width and other invisible charact
   assert.equal(cleanText('é'.repeat(5) + '😀'.repeat(5), 7), 'ééééé😀😀', 'cut by code point');
 });
 
-test('reply: a rejected reply is retried up to three times, then the ask is invalid; a later valid reply counts', async () => {
+test('reply: a rejected reply is retried up to three times, with backoff, then the ask is invalid; a later valid reply counts', async () => {
   const bad = 'not json';
-  const r = await judgeOnce({ asks: 2, replies: [bad, bad, bad, bad, bad, bad, reply({ clarity: 2, cleanliness: 2 })] });
+  const waits = [];
+  const fake = fakeAsk([bad, bad, bad, bad, bad, bad, reply({ clarity: 2, cleanliness: 2 })]);
+  const lines = [];
+  const r = {
+    ...(await judgeImages({
+      images: [{ role: 'subject', path: 'shots/home.png', bytes: PNG }], rubric: rubricFile(), persona: personaFile(), view: 'home', pageState: 'loaded',
+      context: CONTEXT, config: googleCfg(), asks: 2, ask: fake.ask, sleep: async (ms) => { waits.push(ms); }, env: keyEnv(), onAskError: (l) => lines.push(l),
+    })),
+    calls: fake.calls, lines,
+  };
+  assert.deepEqual(waits, [500, 1000, 2000, 500, 1000], 'every retry of a rejected reply waits');
   assert.equal(r.calls.length, 4 + 3);
   assert.deepEqual(r.report.cells[0].scores, [null, 2]);
   assert.deepEqual(r.report.usage, { calls: 2, retries: 5, input_tokens: 300 * 7, output_tokens: 25 * 7 });
@@ -433,7 +443,19 @@ test('cells: the lower-middle median, the range, and unscored below three valid 
   assert.deepEqual(buildCell('clarity', [2, null, null, 5, null]), { criterion: 'clarity', scores: [2, null, null, 5, null], median: null, range: null, valid_asks: 2, status: 'unscored' });
   assert.deepEqual(buildCell('clarity', [null, null, null]), { criterion: 'clarity', scores: [null, null, null], median: null, range: null, valid_asks: 0, status: 'unscored' });
   assert.deepEqual(buildCell('clarity', [5, 1, 3]).range, [1, 5]);
-  assert.equal(buildCell('clarity', [4], 1).status, 'scored', 'one ask asked: one valid ask scores');
+  assert.equal(buildCell('clarity', [4]).status, 'unscored', 'one valid ask never scores');
+});
+
+test('cells: with --asks 1 or 2 every cell is unscored and nothing is counted (three valid asks are always needed)', async () => {
+  for (const asks of [1, 2]) {
+    const r = await judgeOnce({ asks, replies: [reply({ clarity: 2, cleanliness: 2 }, [{ ...OK_FINDING, severity: 'blocker' }])] });
+    assert.equal(r.validAsks, asks);
+    for (const c of r.report.cells) assert.deepEqual([c.status, c.median, c.range, c.valid_asks], ['unscored', null, null, asks], `asks ${asks}`);
+    assert.deepEqual(r.report.counted_findings, [], `asks ${asks}`);
+    assert.equal(r.report.findings.length, asks, 'the findings are still kept');
+  }
+  const three = await judgeOnce({ asks: 3, replies: [reply({ clarity: 2, cleanliness: 2 })] });
+  assert.ok(three.report.cells.every((c) => c.status === 'scored'));
 });
 
 test('cells: a finding counts at major or worse in three of five asks, or a majority of fewer valid asks', () => {
@@ -446,6 +468,8 @@ test('cells: a finding counts at major or worse in three of five asks, or a majo
   assert.deepEqual(countFindings([f(0, 'blocker'), f(2, 'blocker')], 3, ['cleanliness']), [{ criterion: 'cleanliness', severity: 'blocker', asks: [0, 2] }]);
   assert.deepEqual(countFindings([f(0, 'major'), f(0, 'blocker'), f(1, 'major')], 3, ['cleanliness']), [{ criterion: 'cleanliness', severity: 'major', asks: [0, 1] }], 'one ask counts once');
   assert.deepEqual(countFindings([f(0, 'major')], 0, ['cleanliness']), []);
+  assert.deepEqual(countFindings([f(0, 'blocker')], 1, ['cleanliness']), [], 'one valid ask counts nothing');
+  assert.deepEqual(countFindings([f(0, 'blocker'), f(1, 'blocker')], 2, ['cleanliness']), [], 'two valid asks count nothing');
 });
 
 test('cells: counted findings in a run come from valid asks only', async () => {
@@ -516,7 +540,7 @@ async function throughFetch(t, provider, respond, { asks = 1, config = {}, env =
 
 for (const provider of PROVIDERS) {
   test(`structured output: ${provider} ${provider === 'anthropic' ? 'has no structured-output mode (false)' : 'gets the response schema (true)'}`, async (t) => {
-    const r = await throughFetch(t, provider, () => jsonResponse(envelope(provider, GOOD_REPLY)));
+    const r = await throughFetch(t, provider, () => jsonResponse(envelope(provider, GOOD_REPLY)), { asks: 3 });
     const body = r.requests[0].body;
     if (provider === 'google') {
       assert.equal(body.generationConfig.responseMimeType, 'application/json');
@@ -668,7 +692,7 @@ test('judge canary: the key reaches no output', async (t) => {
         const out = [], err = [];
         const reportFile = withReport ? join(DIR, `canary-${provider}-${Object.keys(LEAKY).indexOf(name)}.json`) : null;
         let code = null;
-        try { code = await cmd(judgeArgv(provider, 2, reportFile), { log: (s) => out.push(String(s)), errLog: (s) => err.push(String(s)) }); } catch (e) { noteThrown(e); }
+        try { code = await cmd(judgeArgv(provider, 3, reportFile), { log: (s) => out.push(String(s)), errLog: (s) => err.push(String(s)) }); } catch (e) { noteThrown(e); }
         seen.push(...out, ...err);
         assert.equal(code, outcome.code, `${provider}, ${name}: ${err.join('\n').replaceAll(CANARY, '<the key>')}`);
         if (outcome.stderr) assert.match(err.join('\n'), outcome.stderr, `${provider}, ${name}`);
@@ -727,7 +751,7 @@ test('judge canary: the key reaches no output', async (t) => {
       for (const withReport of [false, true]) {
         writeFileSync(sentLog, '');
         const reportFile = withReport ? join(DIR, `child-${provider}-${Object.keys(LEAKY).indexOf(mode)}.json`) : null;
-        const child = spawnSync(process.execPath, ['--import', CHILD_FETCH, BIN, ...judgeArgv(provider, 2, reportFile)], {
+        const child = spawnSync(process.execPath, ['--import', CHILD_FETCH, BIN, ...judgeArgv(provider, 3, reportFile)], {
           cwd: DIR, encoding: 'utf8',
           env: { PATH: process.env.PATH, FAKE_PROVIDER: provider, FAKE_PROVIDER_MODE: mode, FAKE_SENT_LOG: sentLog, FAKE_EXPECTED_KEY_VAR: KEY_VAR_OF[provider], ...keyEnv(CANARY) },
         });

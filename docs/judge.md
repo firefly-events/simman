@@ -17,9 +17,9 @@ simman judge <image>... --rubric <file> --persona <file> --view <id> --page-stat
 | `--context` | A JSON object (at most 4,096 characters) copied into the report as given. Only `size`, `scroll_stop` and `condition` reach the prompt. |
 | `--build-id` | The build id the report names as `simman_sha`. |
 | `--asks` | How many times the model is asked (default 5, 1 to 20). |
-| `--report` | Also write the report to this file (mode 0600; it must not exist). The report is always printed on stdout. |
+| `--report` | Also write the report to this file. It is created (mode 0600, and it must not exist) before the first provider call, so a path that cannot be written fails before any spend, and it is removed if the run ends without a report. The report is always printed on stdout. |
 | `--session` | A session name the report carries (default `null`). |
-| `--image-root` | Read relative image paths from this folder; the report keeps the paths as given. |
+| `--image-root` | Read image paths relative to this folder; the report keeps the paths as given. A path must be relative, hold no `..`, and resolve (symbolic links followed) inside the folder. |
 | `--config`, `--provider`, `--local` | As for `simman run`. The `judge` role of the config names the provider, model and request settings (`temperature`, `thinking`, `maxTokens`). |
 
 Exit codes: `0` the report was written; `1` the report was written, but no ask got a valid reply; `2` an error
@@ -103,7 +103,7 @@ searched for. It must be exactly
 A reply is rejected when it is not strict JSON, has a key other than `findings` and `scores`, scores a
 criterion that was not asked, misses one, gives a score that is not a whole number on the scale, or has a
 finding with another shape. A rejected reply, a timeout, a network error, HTTP 408, 429 or 5xx is asked again,
-up to three times (with a short backoff after a provider error); any other HTTP error ends the run's asks,
+up to three times, after a backoff of 0.5, 1 and 2 seconds; any other HTTP error ends the run's asks,
 because it would be refused again. An ask that never gets a valid reply is invalid: its score is `null` in
 every cell. One run makes at most `asks` x 4 requests, each with an output-token limit.
 
@@ -113,8 +113,11 @@ character, line and paragraph separators and variation selectors. A finding left
 text is dropped.
 
 An HTTP error is shown on stderr as `ask <n> attempt <m>: <provider> HTTP <status> (<reason>)`, where the
-reason is the provider's short error type (for example `invalid_request_error`), dropped when it shares any
-run of 8 characters with a key.
+reason is the provider's short error type (for example `invalid_request_error`). Only a documented error
+type of a hosted provider is shown, and not when it shares any run of 8 characters with a key.
+
+An image is opened without following a symbolic link and without blocking, and only a regular PNG file of at
+most 20 MB is read: a FIFO, a device or a larger file is refused before it is read.
 
 ## The report (schema 1)
 
@@ -138,11 +141,12 @@ run of 8 characters with a key.
   is built field by field: no config or environment object is copied into it, and every piece of a key is
   replaced in every string.
 - `scores` has one entry per ask, `null` for an invalid ask. A cell is `scored` when at least three asks are
-  valid (or every ask, when fewer than three are asked); an `unscored` cell has `median` and `range` `null`.
+  valid, whatever `--asks` is (with `--asks` 1 or 2 every cell is `unscored`); an `unscored` cell has `median`
+  and `range` `null`.
   The median of an even number of scores is the lower of the two middle values.
 - `findings` keeps the findings of every valid ask with its ask index. A criterion is listed in
-  `counted_findings` when it has a finding at major or worse in a majority of the valid asks (three of five);
-  its severity is `blocker` when a majority found a blocker.
+  `counted_findings` when it has a finding at major or worse in a majority of the valid asks (three of five),
+  and at least three asks are valid; its severity is `blocker` when a majority found a blocker.
 - `usage.calls` counts asks that made a request, `usage.retries` the further attempts; `output_tokens`
   includes thinking tokens.
 - `model.reported` is the model version the provider reported (several are joined with `, `), or `null`.

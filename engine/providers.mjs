@@ -159,11 +159,28 @@ export function providerKeys(cfg = {}, env = process.env) {
 }
 
 /**
+ * The error codes, types and statuses the hosted providers document (Anthropic error types, Google RPC statuses,
+ * OpenAI error types and codes). errorReason keeps only these, so a reason can never carry other text.
+ */
+export const KNOWN_ERROR_REASONS = Object.freeze(new Set([
+  // Anthropic
+  'invalid_request_error', 'authentication_error', 'permission_error', 'not_found_error', 'request_too_large',
+  'rate_limit_error', 'api_error', 'overloaded_error', 'billing_error', 'timeout_error',
+  // Google (google.rpc.Code names)
+  'INVALID_ARGUMENT', 'FAILED_PRECONDITION', 'OUT_OF_RANGE', 'UNAUTHENTICATED', 'PERMISSION_DENIED', 'NOT_FOUND',
+  'ABORTED', 'ALREADY_EXISTS', 'RESOURCE_EXHAUSTED', 'CANCELLED', 'DATA_LOSS', 'UNKNOWN', 'INTERNAL',
+  'UNIMPLEMENTED', 'UNAVAILABLE', 'DEADLINE_EXCEEDED',
+  // OpenAI
+  'insufficient_quota', 'server_error', 'invalid_api_key', 'model_not_found', 'rate_limit_exceeded',
+  'context_length_exceeded', 'unsupported_parameter', 'unsupported_value', 'invalid_value', 'tokens', 'requests',
+]));
+
+/**
  * A short reason for an HTTP error: the provider's own error code, type or status
  * (for example `invalid_request_error` or `INVALID_ARGUMENT`), from the `error`
  * object or the top level of the body. Never the body or its message, which can
- * echo the request; anything that is not a short token, or that shares any run of
- * KEY_FRAGMENT characters with the key (in any case), is dropped.
+ * echo the request; only a value on KNOWN_ERROR_REASONS is kept, and one that shares
+ * any run of KEY_FRAGMENT characters with the key (in any case) is dropped as well.
  */
 export function errorReason(bodyText, apiKey) {
   let j;
@@ -171,7 +188,7 @@ export function errorReason(bodyText, apiKey) {
   if (!j || typeof j !== 'object') return null;
   const e = j.error && typeof j.error === 'object' ? j.error : {};
   for (const v of [e.code, e.type, e.status, j.code, j.type, j.status]) {
-    if (typeof v !== 'string' || !/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(v)) continue;
+    if (typeof v !== 'string' || !KNOWN_ERROR_REASONS.has(v)) continue;
     if (overlapsKey(v, apiKey)) continue;
     return v;
   }

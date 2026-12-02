@@ -62,11 +62,11 @@ export const LEAKY = {
   },
 };
 
-/** How each fake ends for the command (two asks): its exit code, the requests it receives, and whether cells are scored. */
+/** How each fake ends for the command (three asks): its exit code, the requests it receives, and whether cells are scored. */
 export const LEAKY_OUTCOME = {
-  'answers normally': { code: 0, requests: 2, scored: true },
+  'answers normally': { code: 0, requests: 3, scored: true },
   'answers 401 with a body that echoes the request headers': { code: 1, requests: 1, scored: false, stderr: /^ask 0 attempt 1: \w+ HTTP 401 \(authentication_error\)$/m },
-  'fails with a network error whose message holds the URL': { code: 1, requests: 8, scored: false, stderr: /^ask 0 attempt 4: \w+ request failed$/m },
-  'returns non-JSON until the retries are used up': { code: 1, requests: 8, scored: false, stderr: /^ask 1 attempt 4: reply rejected \(not strict JSON\)$/m },
-  'answers 200 with a reply that echoes the request headers': { code: 0, requests: 2, scored: true },
+  'fails with a network error whose message holds the URL': { code: 1, requests: 12, scored: false, stderr: /^ask 0 attempt 4: \w+ request failed$/m },
+  'returns non-JSON until the retries are used up': { code: 1, requests: 12, scored: false, stderr: /^ask 2 attempt 4: reply rejected \(not strict JSON\)$/m },
+  'answers 200 with a reply that echoes the request headers': { code: 0, requests: 3, scored: true },
 };

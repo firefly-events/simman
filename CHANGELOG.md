@@ -114,9 +114,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt. A judge run makes at most `asks` x 4 requests, each with an output-token limit. The
   report is built field by field, and a test plants a stand-in key in every key variable and in
   the role config and finds it in no output, error or report file.
-- Under `--allow-origin`, a script's type can no longer be changed to `speculationrules` once the
-  script exists (attribute, attribute-node and attribute-map setters, and the `type` setter store
-  `text/plain`), so an editor command on such a script cannot start a rule set.
+- Under `--allow-origin`, a script whose type is changed to `speculationrules` after it exists is
+  set back to `text/plain` right after the write (attribute, attribute-node and attribute-map setters,
+  `toggleAttribute`, the `type` setter and an attribute node's setters read the stored value after
+  writing it), and at the next microtask for any other route, so an editor command on such a script
+  cannot start a rule set.
+- `simman judge` reads an image only when it is a regular file of at most 20 MB, opened without
+  following a symbolic link or blocking, and under `--image-root` only inside that folder; the
+  `--report` file is created before the first provider call. An HTTP error shows only a documented
+  error type.
 - A provider error or a model reply that echoes a key no longer reaches a step's `why` or
   `actError`: every 8-character run of a key is replaced with `[REDACTED]`, the rule the
   HTTP error reason already used.

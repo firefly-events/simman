@@ -502,3 +502,12 @@ test('a Google thinking model\'s thought parts are not part of the reply text', 
   const r = await askVision('A', 'p', { provider: 'google', apiKey: 'stand-in-value-0004' });
   assert.equal(r.text, '{"a":1}');
 });
+
+test('errorReason keeps only a documented error type: a short key piece wrapped in other characters, or any unknown token, is dropped', async () => {
+  const key = 'stand-in-value-9876543210';
+  assert.equal(errorReason(JSON.stringify({ error: { type: `${key.slice(0, 7)}Z` } }), key), null);
+  assert.equal(errorReason(JSON.stringify({ error: { status: 'SOMETHING_NEW' } }), key), null);
+  assert.equal(errorReason(JSON.stringify({ error: { code: 'custom_code', type: 'rate_limit_error' } }), key), 'rate_limit_error');
+  assert.equal(errorReason(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED' } }), key), 'RESOURCE_EXHAUSTED');
+  assert.equal(errorReason(JSON.stringify({ error: { code: 'insufficient_quota' } }), key), 'insufficient_quota');
+});

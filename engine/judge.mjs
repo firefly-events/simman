@@ -42,11 +42,11 @@ export const DEFAULT_ASKS = 5;
 export const MAX_ASKS = 20;
 /** Retries of one ask after a rejected reply or a provider error: one call and three retries at most. */
 export const RETRIES = 3;
-/** A cell is scored when at least this many asks are valid (or every ask, when fewer are asked). */
+/** A cell is scored when at least this many asks are valid, whatever --asks is (below three, every cell is unscored). */
 export const MIN_VALID_ASKS = 3;
 /** Length limits of a reply, in characters (code points). */
 export const LIMITS = Object.freeze({ reply: 65536, findings: 20, region: 120, text: 500 });
-/** Backoff before a retry that follows a provider error (ms, doubled each time). */
+/** Backoff before every retry, after a provider error or a rejected reply (ms, doubled each time). */
 export const BACKOFF_MS = 500;
 /** Rubric and persona text limits. */
 const TEXT_MAX = 2000;
@@ -543,11 +543,11 @@ export function lowerMedian(values) {
 
 /**
  * One report cell from a criterion's score per ask (null where the ask was invalid). It is scored when at least
- * `minValid` asks are valid; an unscored cell carries no median and no range.
+ * MIN_VALID_ASKS asks are valid; an unscored cell carries no median and no range.
  */
-export function buildCell(criterion, scores, minValid = MIN_VALID_ASKS) {
+export function buildCell(criterion, scores) {
   const valid = scores.filter((s) => s !== null);
-  const scored = valid.length > 0 && valid.length >= minValid;
+  const scored = valid.length >= MIN_VALID_ASKS;
   return {
     criterion,
     scores: [...scores],
@@ -560,11 +560,12 @@ export function buildCell(criterion, scores, minValid = MIN_VALID_ASKS) {
 
 /**
  * The counted findings: a criterion counts when it has a finding at major or worse in a majority of the valid
- * asks (three of five; with four valid asks three, with three two). Its severity is blocker when a majority
+ * asks (three of five; with four valid asks three, with three two). With fewer than MIN_VALID_ASKS valid asks
+ * nothing counts, as no cell is scored. Its severity is blocker when a majority
  * of the valid asks found a blocker, else major; `asks` lists every ask with a major-or-worse finding on it.
  */
 export function countFindings(findings, validAsks, ids) {
-  if (validAsks < 1) return [];
+  if (validAsks < MIN_VALID_ASKS) return [];
   const need = Math.floor(validAsks / 2) + 1;
   const out = [];
   for (const criterion of ids) {
@@ -712,6 +713,7 @@ export async function judgeImages({
         const checked = checkReply(res?.text, { ids, scale: rubric.scale }, keys);
         if (checked.ok) { got = checked; break; }
         onAskError(`ask ${a} attempt ${attempt + 1}: reply rejected (${checked.reason})`);
+        if (attempt < RETRIES) await sleep(BACKOFF_MS * 2 ** attempt);
       }
     }
     perAsk.push(got);
@@ -719,7 +721,6 @@ export async function judgeImages({
   }
 
   const validAsks = perAsk.filter(Boolean).length;
-  const minValid = Math.min(MIN_VALID_ASKS, asks);
   const at = now();
   const sent = requestSettings(cfg);
   const report = {
@@ -742,7 +743,7 @@ export async function judgeImages({
       max_output_tokens: sent.max_output_tokens,
       structured_output: structuredOutputFor(cfg.provider),
     },
-    cells: ids.map((cid) => buildCell(cid, perAsk.map((p) => (p ? p.scores[cid] : null)), minValid)),
+    cells: ids.map((cid) => buildCell(cid, perAsk.map((p) => (p ? p.scores[cid] : null)))),
     findings,
     counted_findings: countFindings(findings, validAsks, ids),
     usage: { calls, retries, input_tokens: inputTokens, output_tokens: outputTokens },
