@@ -968,6 +968,54 @@ test('control: without an origin allowlist the same pages do prefetch from B (th
   for (const name of Object.keys(SPECULATION_ROUTES)) assert.ok(hits.includes(`GET /prefetch-${name}`), `${name} did not prefetch: ${JSON.stringify(hits)}`);
 });
 
+// Three more routes (PR 3 review): a rule set written by document.write while the page parses (no microtask
+// checkpoint runs while a script is on the stack), written after document.open, and the text of a script whose
+// type was set to speculationrules after insertion, split with Text.splitText. Each prefetches its own URL on B.
+const WRITE_ROUTES = {
+  'write-while-parsing': `document.write('<script type="speculationrules">' + RULES + '</' + 'script>');`,
+  'write-after-open': `setTimeout(() => { document.open(); try { document.write('<p>x</p><script type="speculationrules">' + RULES + '</' + 'script>'); } finally { document.close(); } }, 0);`,
+  'split-text': `const s = document.createElement('script'); s.type = 'text/plain'; s.text = RULES; document.head.appendChild(s); s.setAttribute('type', 'speculationrules'); s.firstChild.splitText(1);`,
+};
+
+async function writeRoutes(t, rules) {
+  let bOrigin = '';
+  const pages = {};
+  for (const [name, code] of Object.entries(WRITE_ROUTES)) {
+    pages[`/${name}`] = (req, res) => {
+      const rulesText = JSON.stringify({ prefetch: [{ source: 'list', urls: [`${bOrigin}/prefetch-${name}`] }] });
+      html(`<p>x</p><script>const RULES = ${JSON.stringify(rulesText)}; try { ${code} } catch (e) { console.log('refused: ' + e.name); }</script>`)(req, res);
+    };
+  }
+  const { a, b } = await listenerPair(t, { a: pages });
+  bOrigin = b.origin;
+  const c = await confined(t, rules(a.origin));
+  if (!c) return null;
+  const refused = [];
+  c.page.on('console', (m) => { if (m.text().startsWith('refused: ')) refused.push(m.text()); });
+  for (const name of Object.keys(WRITE_ROUTES)) {
+    await c.page.goto(`${a.origin}/${name}`);
+    await settle(1200);
+  }
+  const writes = await c.page.evaluate(() => ['write', 'writeln'].map((n) => { try { document[n]('<p>y</p>'); return 'wrote'; } catch (e) { return e.name; } }));
+  await c.context.close();
+  return { hits: b.hits, refused, writes };
+}
+
+test('[SEC] --allow-origin: speculation rules written by document.write (while parsing or after document.open) or exposed by Text.splitText never prefetch an unlisted origin, and document.write and writeln refuse', async (t) => {
+  const r = await writeRoutes(t, (a) => [READ_ONLY_RULE, allowOriginRule([a])]);
+  if (r === null) return;
+  assert.deepEqual(r.hits, [], 'a speculative request reached B');
+  assert.deepEqual(r.writes, ['NotAllowedError', 'NotAllowedError']);
+  assert.ok(r.refused.length >= 1, 'document.write was not refused while the page parsed');
+});
+
+test('control: without an origin allowlist the write and splitText pages do prefetch from B (the routes are live)', async (t) => {
+  const r = await writeRoutes(t, () => [READ_ONLY_RULE]);
+  if (r === null) return;
+  for (const name of Object.keys(WRITE_ROUTES)) assert.ok(r.hits.includes(`GET /prefetch-${name}`), `${name} did not prefetch: ${JSON.stringify(r.hits)}`);
+  assert.deepEqual(r.writes, ['wrote', 'wrote']);
+});
+
 test('runActualFlow: idleTimeoutMs bounds the network-idle wait on a page that never goes idle', async (t) => {
   const { a } = await listenerPair(t, { a: { '/': html(`<script>setInterval(() => fetch('/poll').catch(() => {}), 50);</script>`) } });
   try { await (await chromium.launch()).close(); } catch (error) { t.skip(`no browser: ${error.message}`); return; }

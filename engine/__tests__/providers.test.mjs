@@ -276,3 +276,123 @@ test('a success reply that is not JSON gives a fixed message with no body text',
     assert.equal(error.message.includes(GOOGLE_SHAPED.slice(0, 8)), false);
   }
 });
+
+// ── the reply shape: { text, usage, model_version } (PR 4) ──────────────────────
+
+import { modelVersionOf, providerKeys, redactKey, usageOf } from '../providers.mjs';
+
+/** askVision against one faked reply (no network); returns its value or the error it threw. */
+async function ask(cfg, reply) {
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => {
+    if (reply instanceof Error) throw reply;
+    const text = JSON.stringify(reply);
+    return { ok: true, status: 200, text: async () => text, json: async () => JSON.parse(text) };
+  };
+  try { return { value: await askVision('aW1n', 'prompt', { apiKey: STAND_IN_KEY, ...cfg }) }; }
+  catch (error) { return { error }; }
+  finally { globalThis.fetch = saved; }
+}
+
+// Response bodies in each provider's recorded shape.
+const REPLIES = {
+  google: {
+    body: {
+      candidates: [{ content: { parts: [{ text: '{"x":12,' }, { text: '"y":34}' }] } }],
+      usageMetadata: { promptTokenCount: 1290, candidatesTokenCount: 12, thoughtsTokenCount: 30, totalTokenCount: 1332 },
+      modelVersion: 'gemini-3.5-flash-lite',
+    },
+    expected: { text: '{"x":12,"y":34}', usage: { input_tokens: 1290, output_tokens: 42 }, model_version: 'gemini-3.5-flash-lite' },
+  },
+  anthropic: {
+    body: {
+      id: 'msg_1', model: 'claude-sonnet-4-6-20260101', role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'hm' }, { type: 'text', text: '{"pass":true,' }, { type: 'text', text: '"why":"shown"}' }],
+      usage: { input_tokens: 100, cache_creation_input_tokens: 5, cache_read_input_tokens: 7, output_tokens: 20 },
+    },
+    expected: { text: '{"pass":true,"why":"shown"}', usage: { input_tokens: 112, output_tokens: 20 }, model_version: 'claude-sonnet-4-6-20260101' },
+  },
+  openai: {
+    body: { model: 'gpt-4o-2024-08-06', choices: [{ message: { role: 'assistant', content: '{"x":1,"y":2}' } }], usage: { prompt_tokens: 50, completion_tokens: 9, total_tokens: 59 } },
+    expected: { text: '{"x":1,"y":2}', usage: { input_tokens: 50, output_tokens: 9 }, model_version: 'gpt-4o-2024-08-06' },
+  },
+  mlx: {
+    body: { model: 'local-vl-model', choices: [{ message: { content: 'local reply' } }], usage: { prompt_tokens: 700, completion_tokens: 3 } },
+    expected: { text: 'local reply', usage: { input_tokens: 700, output_tokens: 3 }, model_version: 'local-vl-model' },
+  },
+};
+
+for (const [provider, { body, expected }] of Object.entries(REPLIES)) {
+  test(`${provider}: askVision returns exactly { text, usage, model_version } as the provider reported them`, async () => {
+    const { value, error } = await ask({ provider }, body);
+    assert.equal(error, undefined);
+    assert.deepEqual(Object.keys(value), ['text', 'usage', 'model_version']);
+    assert.deepEqual(value, expected);
+  });
+
+  test(`${provider}: a response with no usage and no model version gives null for both, and the text`, async () => {
+    const bare = JSON.parse(JSON.stringify(body));
+    for (const k of ['usage', 'usageMetadata', 'model', 'modelVersion']) delete bare[k];
+    const { value } = await ask({ provider }, bare);
+    assert.deepEqual(value, { text: expected.text, usage: null, model_version: null });
+  });
+}
+
+test('an empty reply keeps the text the adapters returned before ("")', async () => {
+  for (const provider of ['google', 'anthropic', 'openai', 'mlx']) {
+    const { value } = await ask({ provider }, {});
+    assert.deepEqual(value, { text: '', usage: null, model_version: null }, provider);
+  }
+});
+
+test('usage and model version: odd values become 0 or null, never NaN, a negative or a long string', () => {
+  assert.deepEqual(usageOf('google', { usageMetadata: { promptTokenCount: -5, candidatesTokenCount: 'x', thoughtsTokenCount: 2.9 } }), { input_tokens: 0, output_tokens: 2 });
+  assert.deepEqual(usageOf('anthropic', { usage: { input_tokens: NaN, output_tokens: Infinity } }), { input_tokens: 0, output_tokens: 0 });
+  assert.equal(usageOf('openai', { usage: [1, 2] }), null);
+  assert.equal(usageOf('google', { usageMetadata: null }), null);
+  assert.equal(modelVersionOf('google', { modelVersion: 'x'.repeat(201) }), null);
+  assert.equal(modelVersionOf('openai', { model: 42 }), null);
+  assert.equal(modelVersionOf('anthropic', { model: '' }), null);
+});
+
+test('the judge role calls its provider like any role: { text, usage, model_version } from the judge block', async () => {
+  const opts = { provider: 'mlx', judge: { provider: 'anthropic', model: 'claude-sonnet-4-6', apiKey: STAND_IN_KEY, temperature: 0, thinking: 0 } };
+  const cfg = resolveProviderConfig(opts, 'judge');
+  assert.deepEqual({ provider: cfg.provider, model: cfg.model, temperature: cfg.temperature, thinking: cfg.thinking }, { provider: 'anthropic', model: 'claude-sonnet-4-6', temperature: 0, thinking: 0 });
+  const { value } = await ask(cfg, REPLIES.anthropic.body);
+  assert.deepEqual(value, REPLIES.anthropic.expected);
+  // The judge's settings stay on the judge.
+  const g = resolveProviderConfig(opts, 'grounding');
+  assert.equal(g.provider, 'mlx');
+  for (const k of ['temperature', 'thinking']) assert.equal(Object.hasOwn(g, k), false, k);
+});
+
+// ── a key never reaches a thrown message or a shown reply (PR 3 review, nit 8) ──
+
+const LONG_STAND_IN = 'stand-in-Qz7w-NotAKey-4b9d1e8c2a6f';
+
+test('redactKey replaces the key, a case-changed key and every 8-character piece of it', () => {
+  assert.equal(redactKey(`why ${LONG_STAND_IN} end`, LONG_STAND_IN), 'why [REDACTED] end');
+  assert.equal(redactKey(`why ${LONG_STAND_IN.toUpperCase()} end`, [LONG_STAND_IN]), 'why [REDACTED] end');
+  assert.equal(redactKey(`a${LONG_STAND_IN.slice(9, 17)}b`, LONG_STAND_IN), 'a[REDACTED]b');
+  assert.equal(redactKey('nothing of it here', LONG_STAND_IN), 'nothing of it here');
+  assert.equal(redactKey('short values are no key', ['short', '', null]), 'short values are no key');
+});
+
+test('providerKeys holds the config key and every key variable that is set', () => {
+  const env = { GEMINI_API_KEY: LONG_STAND_IN, OPENAI_API_KEY: 'tiny', OTHER: 'x'.repeat(30) };
+  assert.deepEqual(providerKeys({ apiKey: STAND_IN_KEY }, env), [STAND_IN_KEY, LONG_STAND_IN]);
+});
+
+test('a thrown provider error never shows the key, whole or in pieces; a clean error is thrown as is', async () => {
+  for (const provider of ['google', 'anthropic', 'openai', 'mlx']) {
+    const leak = new TypeError(`fetch failed: ${LONG_STAND_IN} and ${LONG_STAND_IN.slice(4, 16).toUpperCase()}`);
+    const { error } = await ask({ provider, apiKey: LONG_STAND_IN }, leak);
+    assert.equal(error.name, 'TypeError');
+    assert.equal(error.message.toLowerCase().includes(LONG_STAND_IN.slice(4, 12).toLowerCase()), false, error.message);
+    assert.match(error.message, /^fetch failed: \[REDACTED\] and \[REDACTED\]$/);
+    const clean = new Error('connect ECONNREFUSED');
+    const second = await ask({ provider, apiKey: LONG_STAND_IN }, clean);
+    assert.equal(second.error, clean);
+  }
+});

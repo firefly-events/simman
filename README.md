@@ -184,10 +184,12 @@ aborted and listed like any blocked request: a link to another port, a redirect
 to another host, a `goto` with an absolute URL. A popup or new tab that opens
 on another origin, or whose first navigation was aborted, is closed. Speculation
 rules are switched off: a rule set in the page, added by script through the DOM
-methods that insert nodes or set an element's text, or named in a
+methods that insert nodes, set an element's text or split a text node, or named in a
 `Speculation-Rules` response header is made inert or refused before Chromium acts on
-it. This is done by a script SimMan adds to every page, not by a browser switch, so a
-way of adding rules that it does not cover would not be caught.
+it, and `document.write` and `document.writeln` refuse (they write markup the parser
+reads before any check can run). This is done by a script SimMan adds to every page,
+not by a browser switch, so a way of adding rules that it does not cover would not be
+caught.
 
 Under `--read-only` the browser context SimMan creates blocks service workers.
 

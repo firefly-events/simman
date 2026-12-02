@@ -27,6 +27,9 @@
  *     opts.evidence — optional sink; after each step runFlow awaits opts.evidence.step(entry) with
  *       { i, screenshot (viewport PNG buffer or null), page_origin, console[], page_errors[],
  *       failed_requests[], blocked[], timing_ms }. The RunReport it returns gains no field.
+ *       When the sink has a `usage` method, every provider call calls opts.evidence.usage(u) once, with
+ *       u = { input_tokens, output_tokens } as the provider reported them, or null (no usage reported, or
+ *       the call failed).
  *
  * Config env vars:
  *   MLX_URL      — MLX completions endpoint (default: http://localhost:8089/v1/chat/completions)
@@ -41,10 +44,10 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { askVision, resolveProviderConfig } from './providers.mjs';
+import { askVision, providerKeys, redactKey, resolveProviderConfig } from './providers.mjs';
 import {
-  browserEnv, createBlockState, EVIDENCE_ENTRY_LIMIT, evidenceText, installBlockRouting, installRedirectGuard, READ_ONLY_RULE,
-  redactUrl, removeBlockRouting, storageStateError, validateStorageState,
+  browserEnv, createBlockState, EVIDENCE_ENTRY_LIMIT, evidenceText, evidenceUrl, installBlockRouting, installRedirectGuard, READ_ONLY_RULE,
+  removeBlockRouting, storageStateError, validateStorageState,
 } from './browser-context.mjs';
 
 // ─── Default config (env-driven; overridable per-call via opts) ──────────────
@@ -71,6 +74,10 @@ const DEFAULTS = {
 // (pass/fail VQA — any provider). Back-compatible: legacy opts { mlx, model }
 // map to the local provider. Timeout/abort surfaces as a thrown error caught by
 // runFlow's per-step try/catch (rec.actError / rec.verify.why).
+//
+// The one place the engine calls the provider: it hands each call's usage to the evidence sink (when the
+// caller passed one with a `usage` method) and returns the reply TEXT, so locate and verify parse a string.
+// Any piece of a key in the reply is replaced: a reply the model wrote can end up in a step's `why`.
 
 async function ask(b64, text, opts = {}, role = 'grounding') {
   const cfg = resolveProviderConfig(opts, role);
@@ -80,7 +87,24 @@ async function ask(b64, text, opts = {}, role = 'grounding') {
     if (!cfg.model) cfg.model = opts.model || DEFAULTS.model;
   }
   if (cfg.timeoutMs == null) cfg.timeoutMs = opts.timeoutMs ?? DEFAULTS.timeoutMs;
-  return askVision(b64, text, cfg);
+  const count = (u) => {
+    if (typeof opts.evidence?.usage !== 'function') return;
+    try { opts.evidence.usage(u); } catch { /* a sink's failure never fails the step */ }
+  };
+  let res;
+  try {
+    res = await askVision(b64, text, cfg);
+  } catch (e) {
+    count(null);
+    throw e;
+  }
+  count(res?.usage ?? null);
+  return redactKey(res?.text ?? '', providerKeys(cfg));
+}
+
+/** Every key a run's roles hold (and every key variable that is set): what a step's text must not show. */
+function runKeys(opts = {}) {
+  return [...new Set(['grounding', 'verify', 'synth', 'judge', null].flatMap((role) => providerKeys(resolveProviderConfig(opts, role))))];
 }
 
 // ─── PNG dimension reader (no dep) ───────────────────────────────────────────
@@ -612,15 +636,17 @@ export async function runFlow(page, scenario, binding, opts = {}) {
   const listeners = sink ? {
     console: (msg) => keep('console', () => evidenceText(`${msg.type()}: ${msg.text()}`)),
     pageerror: (error) => keep('page_errors', () => evidenceText(error?.message ?? error)),
-    requestfailed: (req) => keep('failed_requests', () => ({ method: String(req.method()), url: redactUrl(req.url()), error: evidenceText(req.failure?.()?.errorText ?? 'failed') })),
+    requestfailed: (req) => keep('failed_requests', () => ({ method: String(req.method()), url: evidenceUrl(req.url()), error: evidenceText(req.failure?.()?.errorText ?? 'failed') })),
     response: (res) => {
       const status = typeof res.status === 'function' ? res.status() : 0;
-      if (status >= 400) keep('failed_requests', () => ({ method: String(res.request().method()), url: redactUrl(res.url()), status }));
+      if (status >= 400) keep('failed_requests', () => ({ method: String(res.request().method()), url: evidenceUrl(res.url()), status }));
     },
   } : {};
   for (const [event, fn] of Object.entries(listeners)) page.on(event, fn);
 
   const report = [];
+  // A provider error or a model reply can echo a key; neither reaches a step's actError or why.
+  const keys = runKeys(opts);
 
   try {
     for (let i = 0; i < scenario.steps.length; i++) {
@@ -648,7 +674,7 @@ export async function runFlow(page, scenario, binding, opts = {}) {
         }
       } catch (e) {
         rec.acted = false;
-        rec.actError = String(e.message || e).split('\n')[0];
+        rec.actError = redactKey(String(e.message || e).split('\n')[0], keys);
       }
 
       // VERIFY — a capture step is judged by its file, never by a vision verify
@@ -662,8 +688,9 @@ export async function runFlow(page, scenario, binding, opts = {}) {
         await page.waitForTimeout(500);
         try {
           rec.verify = await verify(page, step.expected, opts);
+          rec.verify.why = redactKey(rec.verify.why, keys);
         } catch (e) {
-          rec.verify = { pass: false, why: 'verify-error: ' + String(e.message || e).slice(0, 80) };
+          rec.verify = { pass: false, why: redactKey('verify-error: ' + String(e.message || e).slice(0, 80), keys) };
         }
       }
 
@@ -740,7 +767,7 @@ async function stepEvidence(page, i, started, seen, blockState) {
     page_origin = origin === 'null' ? null : origin;
   } catch { /* no URL */ }
   const blocked = (blockState?.blocked || []).filter((x) => x.i === i).slice(0, EVIDENCE_ENTRY_LIMIT)
-    .map((x) => ({ method: String(x.method), url: redactUrl(x.url) }));
+    .map((x) => ({ method: String(x.method), url: evidenceUrl(x.url) }));
   return { i, screenshot, page_origin, console: seen.console, page_errors: seen.page_errors, failed_requests: seen.failed_requests, blocked, timing_ms };
 }
 
@@ -771,6 +798,8 @@ function hasAllowedPost(networkState, blockState) {
 //   skipVerify     — true: native steps make no vision verify call (opt-in; vision steps still verify)
 //   evidence       — optional per-step evidence sink (see runFlow)
 //   idleTimeoutMs  — bound on each network-idle wait (default: Playwright's 30 s)
+//   judge          — optional judge role block ({ provider, model, apiKey, temperature, thinking }); a run
+//                    never calls it, it travels with the opts for a later judging step
 //
 // SimMan's own browser is launched with the environment minus every provider key variable, and under
 // --read-only its context blocks service workers.
@@ -783,10 +812,10 @@ export async function runActualFlow(options = {}) {
     baseUrl, coords, viewport, headless = true,
     page: providedPage, onStep, capturesDir, skipVerify = false, evidence, idleTimeoutMs,
     deviceScaleFactor = 1, isMobile = false, hasTouch = false, storageState, block = [],
-    // Provider selection (optional). `provider` sets a global default; `grounding`
-    // and `verify` are per-role override blocks ({ provider, model, endpoint, apiKey }).
+    // Provider selection (optional). `provider` sets a global default; `grounding`,
+    // `verify` and `judge` are per-role override blocks ({ provider, model, endpoint, apiKey }).
     // Omitted → local MLX defaults, preserving the mlxEndpoint/mlxModel convenience.
-    provider, grounding, verify,
+    provider, grounding, verify, judge,
   } = options;
 
   if (!scenario || typeof scenario !== 'object') {
@@ -815,6 +844,7 @@ export async function runActualFlow(options = {}) {
     storageState: selectedStorageState,
     block,
     provider, grounding, verify,
+    ...(judge ? { judge } : {}),
     skipVerify: skipVerify === true,
     evidence,
     idleTimeoutMs,
