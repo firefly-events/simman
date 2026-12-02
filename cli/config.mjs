@@ -24,7 +24,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
-import { parseDevice, validateStorageState } from '../engine/browser-context.mjs';
+import { allowOriginRule, normalizeOrigin, parseDevice, READ_ONLY_RULE, validateStorageState } from '../engine/browser-context.mjs';
 import { HOSTED_DEFAULT_MODELS, DEFAULT_MAX_TOKENS } from '../engine/providers.mjs';
 
 const LOCAL_ENDPOINT = 'http://127.0.0.1:8089/v1/chat/completions';
@@ -182,10 +182,23 @@ export function resolveBrowserOptions({ flags = {}, data = {}, env = process.env
     ? flags['storage-state']
     : data.storageState;
   const selectedBlocks = flags.block !== undefined ? flags.block : data.block;
+  const block = selectedBlocks === undefined ? [] : (Array.isArray(selectedBlocks) ? selectedBlocks.map(String) : [String(selectedBlocks)]);
+  // --read-only, or readOnly: true in the config: one rule that aborts every method but GET, HEAD and
+  // OPTIONS. The flag cannot turn off a config file's readOnly.
+  if (data.readOnly !== undefined && typeof data.readOnly !== 'boolean') throw new Error('config: readOnly must be true or false');
+  const readOnly = flags['read-only'] === true || data.readOnly === true;
+  if (readOnly) block.push(READ_ONLY_RULE);
+  // --allow-origin (repeatable), or allowOrigin in the config: every request to another origin is aborted.
+  const selectedOrigins = flags['allow-origin'] !== undefined ? flags['allow-origin'] : data.allowOrigin;
+  const allowOrigin = selectedOrigins === undefined || selectedOrigins === null ? []
+    : [...new Set((Array.isArray(selectedOrigins) ? selectedOrigins : [selectedOrigins]).map(normalizeOrigin))];
+  if (allowOrigin.length > 0) block.push(allowOriginRule(allowOrigin));
   return {
     ...device,
     ...(selectedState !== undefined ? { storageState: validateStorageState(selectedState) } : {}),
-    block: selectedBlocks === undefined ? [] : (Array.isArray(selectedBlocks) ? selectedBlocks.map(String) : [String(selectedBlocks)]),
+    block,
+    readOnly,
+    allowOrigin,
   };
 }
 

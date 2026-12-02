@@ -191,3 +191,93 @@ test('CLI help documents all three flags and device syntax', async () => {
   for (const flag of ['--device', '--storage-state', '--block']) assert.ok(c.out.join('\n').includes(flag), `${flag} missing from help`);
   assert.match(c.out.join('\n'), /390x844@3,touch|width.*height/i);
 });
+
+// ---------------------------------------------------------------------------------------------
+// --read-only and --allow-origin
+// ---------------------------------------------------------------------------------------------
+
+const ORDERS = 'https://app.test/api/orders';
+const reads = ['GET', 'HEAD', 'OPTIONS'].map((method) => ({ url: ORDERS, method }));
+const writes = ['POST', 'PUT', 'PATCH', 'DELETE'].map((method) => ({ url: ORDERS, method }));
+
+test('CLI --read-only with no --block and no config block installs routing and aborts only writes', async (t) => {
+  const f = fixture(t), c = captureIO();
+  const h = browserHarness(t, { initialRequests: [...reads, ...writes] });
+  assert.equal(await run(args(f, ['--read-only', '--json']), c.io), 0, c.err.join('\n'));
+  assert.ok(h.routes.length > 0, 'no route was installed');
+  assert.ok(h.events.findIndex(([n]) => n === 'route') < h.events.findIndex(([n]) => n === 'goto'), 'routing came after the first navigation');
+  assert.deepEqual(h.aborted.map((r) => r.method), ['POST', 'PUT', 'PATCH', 'DELETE']);
+  for (const { method } of reads) assert.ok(h.continued.some((r) => r.url === ORDERS && r.method === method), method);
+  const report = JSON.parse(c.out.at(-1));
+  assert.deepEqual(report.blocked.map(({ method, url, i, action }) => ({ method, url, i, action })),
+    ['POST', 'PUT', 'PATCH', 'DELETE'].map((method) => ({ method, url: ORDERS, i: null, action: 'navigation' })));
+});
+
+test('CLI readOnly: true in the config has the same effect, and --read-only adds to --block', async (t) => {
+  const f = fixture(t), c = captureIO();
+  const h = browserHarness(t, { initialRequests: [...reads, ...writes, { url: 'https://stripe.test/pixel.gif', method: 'GET' }] });
+  f.writeConfig({ readOnly: true });
+  assert.equal(await run(args(f, ['--block', 'stripe.test']), c.io), 0, c.err.join('\n'));
+  assert.deepEqual(h.aborted.map((r) => `${r.method} ${r.url}`), [...writes.map((r) => `${r.method} ${ORDERS}`), 'GET https://stripe.test/pixel.gif']);
+});
+
+test('CLI a readOnly config value that is not a boolean exits 2 before a browser starts', async (t) => {
+  const f = fixture(t), h = browserHarness(t), c = captureIO();
+  f.writeConfig({ readOnly: 'yes' });
+  assert.equal(await run(args(f), c.io), 2);
+  assert.match(c.err.join('\n'), /readOnly/);
+  assert.equal(h.contexts.length, 0);
+});
+
+test('CLI --read-only: a blocked write cannot satisfy its truth, and the run exits 1', async (t) => {
+  const f = fixture(t), c = captureIO();
+  browserHarness(t, { actionRequests: [[{ url: `${ORDERS}?token=private`, method: 'POST' }]] });
+  f.writeScenario([{ action: 'Submit order', expected: 'accepted', do: { tapRole: 'Submit' }, truth: { kind: 'network', match: '/api/orders', method: 'POST' } }]);
+  assert.equal(await run(args(f, ['--read-only', '--json']), c.io), 1);
+  const report = JSON.parse(c.out.at(-1));
+  assert.equal(report.steps[0].truth, false);
+  assert.equal(report.steps[0].why, 'blocked');
+  assert.deepEqual(report.blocked, [{ method: 'POST', url: `${ORDERS}?token=REDACTED`, i: 0, action: 'Submit order' }]);
+});
+
+test('CLI repeatable --allow-origin reaches the engine; other origins are aborted', async (t) => {
+  const f = fixture(t), c = captureIO();
+  const h = browserHarness(t, { initialRequests: [
+    { url: 'https://app.test/api/list', method: 'GET' }, { url: 'https://cdn.test/app.js', method: 'GET' },
+    { url: 'https://other.test/page', method: 'GET' }, { url: 'https://app.test:8443/x', method: 'GET' },
+  ] });
+  assert.equal(await run(args(f, ['--allow-origin', 'https://app.test', '--allow-origin', 'https://cdn.test/', '--json']), c.io), 0, c.err.join('\n'));
+  assert.deepEqual(h.aborted.map((r) => r.url), ['https://other.test/page', 'https://app.test:8443/x']);
+  assert.ok(h.continued.some((r) => r.url === 'https://app.test/'), 'the base URL was refused');
+  assert.ok(h.continued.some((r) => r.url === 'https://cdn.test/app.js'));
+  assert.equal(JSON.parse(c.out.at(-1)).blocked.length, 2);
+});
+
+test('CLI allowOrigin in the config reaches the engine; the flag replaces it', async (t) => {
+  const f = fixture(t), c = captureIO();
+  const h = browserHarness(t, { initialRequests: [{ url: 'https://cdn.test/app.js', method: 'GET' }, { url: 'https://other.test/page', method: 'GET' }] });
+  f.writeConfig({ allowOrigin: ['https://app.test', 'https://cdn.test'] });
+  assert.equal(await run(args(f), c.io), 0, c.err.join('\n'));
+  assert.deepEqual(h.aborted.map((r) => r.url), ['https://other.test/page']);
+  const h2 = browserHarness(t, { initialRequests: [{ url: 'https://cdn.test/app.js', method: 'GET' }] });
+  assert.equal(await run(args(f, ['--allow-origin', 'https://app.test']), c.io), 0, c.err.join('\n'));
+  assert.deepEqual(h2.aborted.map((r) => r.url), ['https://cdn.test/app.js']);
+});
+
+for (const bad of ['nonsense', 'file:///tmp/x', 'https://app.test/path', 'https://user:pw@app.test']) {
+  test(`CLI --allow-origin ${JSON.stringify(bad)} exits 2 before a browser starts`, async (t) => {
+    const f = fixture(t), h = browserHarness(t), c = captureIO();
+    assert.equal(await run(args(f, ['--allow-origin', bad]), c.io), 2);
+    assert.match(c.err.join('\n'), /invalid origin/);
+    assert.equal(h.contexts.length, 0);
+  });
+}
+
+test('CLI help documents --read-only, --allow-origin and the method rule', async () => {
+  const c = captureIO();
+  assert.equal(await run(['--help'], c.io), 0);
+  const help = c.out.join('\n');
+  for (const flag of ['--read-only', '--allow-origin']) assert.ok(help.includes(flag), `${flag} missing from help`);
+  assert.match(help, /GET, HEAD or OPTIONS/);
+  assert.match(help, /POST <pattern>/);
+});

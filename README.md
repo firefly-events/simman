@@ -135,13 +135,40 @@ plans, or errors.
 Use repeatable `--block <pattern>` flags, or a `block` array in config, to abort
 matching requests before navigation. Patterns match URL substrings; `*` is a
 simple wildcard, and CLI patterns replace config patterns. Blocked requests are
-listed in the JSON report as `{ method, url, i, action }`, counted in the human
-summary, and cannot satisfy a network truth signal. Synthesis applies the same
-device, state, and block protections during exploration and approved execution.
-The redirect-hop guard applies to the page SimMan drives. Popup redirects and
-other separate targets are outside its scope; direct initial requests from
-those targets still use context routing. Service-worker traffic and WebSocket
-frames are outside this policy.
+listed in the JSON report as `{ method, url, i, action }` (query values, URL
+credentials and fragments redacted), counted in the human summary, and cannot
+satisfy a network truth signal. Synthesis applies the same device, state, and
+block protections during exploration and approved execution.
+
+A rule may name methods: `POST /api/orders` aborts only a POST to a matching
+URL, so a page can still poll `GET /api/orders`. Methods are upper case and
+comma-separated (`POST,PUT,DELETE /api/`); a leading `!` means every method
+except those listed (`!GET /api/`). A pattern with no method prefix matches
+every method, as before.
+
+`--read-only` (or `readOnly: true` in config) aborts every request whose method
+is not GET, HEAD or OPTIONS, on every URL. It needs no `--block` pattern and
+adds to any you give; a config `readOnly: true` cannot be turned off from the
+command line. `simman synthesize --read-only` applies it to exploration and to
+the approved run, and its replay command carries `--read-only`.
+
+`--allow-origin <origin>` (repeatable, or an `allowOrigin` list in config)
+confines the browser to the listed origins (`http(s)://host[:port]`; list the
+base URL's origin too). Every request to another origin is aborted and listed
+like any blocked request: a link to another port, a redirect to another host,
+a `goto` with an absolute URL. A popup or new tab that opens on another origin
+is closed.
+
+What the policy covers: requests from every page of the browser context go
+through context routing, and the redirect hops of the page SimMan drives are
+checked again before they leave (a 307 or 308 keeps the method, so a redirected
+POST is still a POST). With `--allow-origin`, popups and new tabs get the same
+redirect check from the moment their page event arrives; a redirect chain that
+starts before that is outside it, and such a page is closed when it lands on
+another origin. Without `--allow-origin`, popup redirects and other separate
+targets are outside the redirect check; their direct requests still use
+context routing. Service-worker traffic and WebSocket frames are outside this
+policy.
 
 Truth signals are user-defined — declare your own app's ground truth per step:
 

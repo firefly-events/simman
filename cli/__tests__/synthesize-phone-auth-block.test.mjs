@@ -147,3 +147,43 @@ test('agent synthesize itself uses phone/storage/block options before exploring'
   assert.deepEqual(h.aborted, [{ url: BLOCKED, method: 'POST' }]);
   assertNoSecrets(plan);
 });
+
+test('synthesize --read-only reaches BOTH exploration and approved execution', async (t) => {
+  const f = fixture(t), c = captureIO();
+  const h = browserHarness(t, { initialRequests: [{ url: BLOCKED, method: 'POST' }, { url: 'https://app.test/api/list', method: 'GET' }] });
+  assert.equal(await run(args(f, ['--read-only', '--json']), c.io), 0, c.err.join('\n'));
+  assert.equal(h.contexts.length, 2);
+  assert.deepEqual(h.aborted, [{ url: BLOCKED, method: 'POST' }, { url: BLOCKED, method: 'POST' }], 'both phases must abort the write');
+  assert.equal(h.continued.filter((r) => r.url === 'https://app.test/api/list').length, 2);
+  const events = h.events.filter(([name]) => ['route', 'goto'].includes(name)).map(([name]) => name);
+  assert.deepEqual(events, ['route', 'goto', 'route', 'goto'], 'routing must come before each navigation');
+});
+
+test('synthesize replay command carries --read-only, not the derived rule', async (t) => {
+  const f = fixture(t), c = captureIO();
+  browserHarness(t);
+  f.writeConfig({ block: ['stripe.test'] });
+  assert.equal(await run(args(f, ['--read-only', '--no-run']), c.io), 0, c.err.join('\n'));
+  const replay = c.out.find((line) => line.includes('re-run any time'));
+  assert.match(replay, /'--read-only'/);
+  assert.match(replay, /'--block=stripe\.test'/);
+  assert.doesNotMatch(replay, /GET,HEAD,OPTIONS/);
+  // A config readOnly is replayed the same way.
+  const g = fixture(t), d = captureIO();
+  g.writeConfig({ readOnly: true });
+  assert.equal(await run(args(g, ['--no-run']), d.io), 0, d.err.join('\n'));
+  assert.match(d.out.find((line) => line.includes('re-run any time')), /'--read-only'/);
+});
+
+test('synthesize --allow-origin applies to both phases and is replayed', async (t) => {
+  const f = fixture(t), c = captureIO();
+  const h = browserHarness(t, { initialRequests: [{ url: 'https://other.test/page', method: 'GET' }] });
+  assert.equal(await run(args(f, ['--allow-origin', 'https://app.test', '--json']), c.io), 0, c.err.join('\n'));
+  assert.deepEqual(h.aborted.map((r) => r.url), ['https://other.test/page', 'https://other.test/page']);
+  const g = fixture(t), d = captureIO();
+  browserHarness(t);
+  assert.equal(await run(args(g, ['--allow-origin', 'https://app.test', '--no-run']), d.io), 0, d.err.join('\n'));
+  const replay = d.out.find((line) => line.includes('re-run any time'));
+  assert.match(replay, /'--allow-origin' 'https:\/\/app\.test'/);
+  assert.doesNotMatch(replay, /object Object/);
+});
