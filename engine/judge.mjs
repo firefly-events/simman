@@ -214,7 +214,8 @@ const PERSONA_KEYS = ['schema', 'id', 'who', 'knowledge', 'goal', 'tasks', 'size
 /**
  * Check a parsed persona (schema 1) and return what the judge reads. Pure: no file, no provider call.
  * `tasks` is a map of view ids to one sentence each; `size` is kept as given; `device` must be a SimMan
- * device string; `storage_state` is null or a path (the judge does not read it).
+ * device string; `storage_state` is null or a path, returned as given (the judge does not read it; `simman run
+ * --persona` does, through engine/persona.mjs).
  * @param {unknown} data
  */
 export function parsePersona(data) {
@@ -243,7 +244,8 @@ export function parsePersona(data) {
   if (data.storage_state !== undefined && data.storage_state !== null && !isText(data.storage_state)) {
     throw new JudgeError('persona: storage_state must be null or a path');
   }
-  return { id: pid, who, knowledge: data.knowledge, goal, tasks, size, device, point_of_view: pov };
+  const storageState = data.storage_state === undefined || data.storage_state === null ? null : data.storage_state;
+  return { id: pid, who, knowledge: data.knowledge, goal, tasks, size, device, point_of_view: pov, storage_state: storageState };
 }
 
 function readYamlBytes(path, what) {

@@ -4,12 +4,12 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { parseScenario } from '../scenario.mjs';
-import { look, native, runActualFlow, runFlow } from '../flow-runner.mjs';
+import { look, native, runActualFlow, runFlow, settle } from '../flow-runner.mjs';
 import { COLOR_SCHEMES, parseColorScheme } from '../browser-context.mjs';
 import { REPORT_KEYS } from '../judge.mjs';
 import { run } from '../../cli/run.mjs';
@@ -228,7 +228,7 @@ test('a look whose viewport size changed during the step fails', async () => {
 
 test('a look never overwrites an image and never follows a link where an image goes', async () => {
   const dir = freshDir();
-  mkdirSync(join(dir, 'orders'));
+  mkdirSync(join(dir, 'orders'), { mode: 0o700 });
   writeFileSync(join(dir, 'orders', '1.png'), 'keep me');
   await assert.rejects(native(lookPage(), lookStep(), { capturesDir: dir }), /EEXIST/);
   assert.equal(readFileSync(join(dir, 'orders', '1.png'), 'utf8'), 'keep me');
@@ -236,7 +236,7 @@ test('a look never overwrites an image and never follows a link where an image g
   const dir2 = freshDir();
   const target = join(dir2, 'elsewhere.txt');
   writeFileSync(target, 'outside');
-  mkdirSync(join(dir2, 'orders'));
+  mkdirSync(join(dir2, 'orders'), { mode: 0o700 });
   symlinkSync(target, join(dir2, 'orders', '0.png'));
   await assert.rejects(native(lookPage(), lookStep(), { capturesDir: dir2 }), /EEXIST|ELOOP/);
   assert.equal(readFileSync(target, 'utf8'), 'outside');
@@ -248,6 +248,102 @@ test('a look refuses a name that is a link to another folder', async () => {
   symlinkSync(other, join(dir, 'orders'));
   await assert.rejects(native(lookPage(), lookStep(), { capturesDir: dir }), /not a folder/);
   assert.deepEqual(readdirSync(other), []);
+});
+
+// ── The look's folder stays the folder that was checked (PR 6 review, finding 1) ─
+
+test('a look whose folder is swapped for a link while a stop settles removes the file made through the link and fails', async () => {
+  const dir = freshDir();
+  const other = freshDir();
+  let settles = 0;
+  // While stop 1 settles, the folder is renamed and a link to another folder is put at its path.
+  const page = lookPage({ onSettle: () => {
+    if (++settles === 2) { renameSync(join(dir, 'orders'), join(dir, 'orders-moved')); symlinkSync(other, join(dir, 'orders')); }
+  } });
+  await assert.rejects(native(page, lookStep(), { capturesDir: dir }), /folder orders changed during the step; 1\.png was not written/);
+  assert.deepEqual(readdirSync(other), [], 'a file was left in the link\'s target');
+  assert.deepEqual(readdirSync(join(dir, 'orders-moved')), ['0.png'], 'the image written before the swap');
+  assert.equal(page.log.filter((e) => e.op === 'shot').length, 2, 'the look went on after the swap');
+});
+
+test('a look whose folder is replaced by another real folder fails and leaves nothing in the new folder', async () => {
+  const dir = freshDir();
+  let settles = 0;
+  const page = lookPage({ onSettle: () => {
+    if (++settles === 3) { renameSync(join(dir, 'orders'), join(dir, 'orders-old')); mkdirSync(join(dir, 'orders'), { mode: 0o700 }); }
+  } });
+  await assert.rejects(native(page, lookStep(), { capturesDir: dir }), /changed during the step; 2\.png was not written/);
+  assert.deepEqual(readdirSync(join(dir, 'orders')), []);
+  assert.deepEqual(readdirSync(join(dir, 'orders-old')).sort(), ['0.png', '1.png']);
+});
+
+test('a judging look whose folder is swapped while it judges fails, and the report made through the link is removed', async () => {
+  const dir = freshDir();
+  const other = freshDir();
+  const { ask } = fakeJudge();
+  let asked = 0;
+  // The first judge request swaps the folder: the first report's write must not land in the link's target.
+  const swapping = async (...a) => {
+    if (asked++ === 0) { renameSync(join(dir, 'orders'), join(dir, 'orders-moved')); symlinkSync(other, join(dir, 'orders')); }
+    return ask(...a);
+  };
+  const opts = { capturesDir: dir, judge: JUDGE_CFG, judgeDeps: { ask: swapping, sleep: noSleep } };
+  await assert.rejects(native(lookPage(), lookStep(judging), opts), /changed during the step; 0\.judge\.json was not written/);
+  assert.deepEqual(readdirSync(other), []);
+  assert.deepEqual(readdirSync(join(dir, 'orders-moved')).sort(), ['0.png', '1.png', '2.png']);
+});
+
+test('a look refuses a folder that group or others can write, before the first image', async () => {
+  const dir = freshDir();
+  mkdirSync(join(dir, 'orders'));
+  chmodSync(join(dir, 'orders'), 0o777);
+  const page = lookPage();
+  await assert.rejects(native(page, lookStep(), { capturesDir: dir }), /can be written by group or others/);
+  assert.deepEqual(readdirSync(join(dir, 'orders')), []);
+  assert.ok(!page.log.some((e) => e.op === 'shot'), 'a screenshot was taken');
+  chmodSync(join(dir, 'orders'), 0o750);
+  await native(lookPage(), lookStep(), { capturesDir: dir });
+  assert.deepEqual(readdirSync(join(dir, 'orders')).sort(), ['0.png', '1.png', '2.png'], 'a folder only the owner can write is used');
+});
+
+// ── The look records each stop's scroll position (PR 6 review, nit 4) ─────────
+
+test('a look keeps each stop\'s scroll position as the page reported it', async () => {
+  const page = lookPage({ scrollHeight: 3000, clientHeight: 800 });
+  const out = await native(page, lookStep(), { capturesDir: freshDir() });
+  assert.deepEqual(out.look.scroll, [0, 1100, 2200].map((top) => ({ top, scrollHeight: 3000, clientHeight: 800 })));
+  // A page that fakes its range (no scroll room) shows it: three stops at the top.
+  const flat = await native(lookPage({ scrollHeight: 800, clientHeight: 800 }), lookStep(), { capturesDir: freshDir() });
+  assert.deepEqual(flat.look.scroll.map((x) => x.top), [0, 0, 0]);
+  // What the page reports is kept only as a finite number.
+  const odd = lookPage();
+  const evaluate = odd.evaluate;
+  odd.evaluate = async (fn, arg) => (typeof arg === 'number' ? (await evaluate(fn, arg), { top: 'x', scrollHeight: Infinity, clientHeight: 800 }) : evaluate(fn, arg));
+  const kept = await native(odd, lookStep({ stops: [0] }), { capturesDir: freshDir() });
+  assert.deepEqual(kept.look.scroll, [{ top: null, scrollHeight: null, clientHeight: 800 }]);
+});
+
+// ── settle is bounded in Node (PR 6 review, nit 3) ────────────────────────────
+
+test('settle returns after its Node-side limit when the page never lets it finish', async () => {
+  const never = { evaluate: () => new Promise(() => {}) };
+  const t0 = Date.now();
+  await settle(never, 50);
+  assert.ok(Date.now() - t0 < 2000, 'settle waited for the page');
+  // A rejected evaluate (a closed page) still ends settle quietly.
+  await settle({ evaluate: () => Promise.reject(new Error('closed')) }, 50);
+});
+
+test('a look and a capture on a page whose settle never finishes still store their images', async () => {
+  const page = lookPage();
+  const evaluate = page.evaluate;
+  // requestAnimationFrame never calls back: the settle evaluate never resolves.
+  page.evaluate = (fn, arg) => (typeof arg === 'number' ? evaluate(fn, arg) : new Promise(() => {}));
+  const dir = freshDir();
+  const out = await native(page, lookStep(), { capturesDir: dir, settleLimitMs: 30 });
+  assert.equal(out.look.images.length, 3);
+  const cap = await native(page, { act: 'capture', args: { name: 'still', viewport: true } }, { capturesDir: dir, settleLimitMs: 30 });
+  assert.ok(existsSync(cap.capture));
 });
 
 test('a look without a captures directory, or with bad args, throws before touching the page', async () => {

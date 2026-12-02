@@ -5,7 +5,7 @@
  *   simman run <file.yaml> [--local] [--provider <p>] [--base-url <url>]
  *                          [--no-headless] [--json] [--captures <dir>]
  *                          [--report <file>] [--build-id <id>] [--skip-verify]
- *                          [--color-scheme light|dark]
+ *                          [--color-scheme light|dark] [--persona <file>]
  *
  * Loads a scenario file (Slice 1), resolves a vision provider, runs it through the
  * engine, prints a report, and exits 0 (pass) / 1 (fail) / 2 (error). `simman plan`
@@ -18,6 +18,7 @@ import { loadScenario } from '../engine/scenario.mjs';
 import { runActualFlow } from '../engine/flow-runner.mjs';
 import { parseColorScheme } from '../engine/browser-context.mjs';
 import { JudgeError, loadPersonaFile, loadRubricFile } from '../engine/judge.mjs';
+import { loadRunPersona } from '../engine/persona.mjs';
 import { buildRunReport, renderReport } from './report.mjs';
 import { doctor } from './doctor.mjs';
 import { resolveProviders, missingKeyRoles } from './config.mjs';
@@ -37,11 +38,15 @@ Options:
   --provider <name>     vision provider for all roles: google | mlx
   --config <path>       explicit config file (else autodiscover simman.config.*)
   --coords <px|norm>    override the grounding coordinate convention
-  --device <WxH[@scale][,touch]>  emulate a viewport/device context
+  --device <WxH[@scale][,touch]>  emulate a viewport/device context,
+                        e.g. 390x844@3,touch
   --storage-state <file>  load Playwright storage state from this path
+  --persona <file>      (run) take the device and, when the file names one, the
+                        storage state from this persona (YAML, schema 1; see
+                        docs/judge.md). Order: flag, persona, config file,
+                        VIEWPORT_W/VIEWPORT_H, then 1280x800
   --block <pattern>     abort matching requests (repeatable; * is a glob;
                         "POST <pattern>" or "!GET,HEAD <pattern>" names methods)
-                        e.g. 390x844@3,touch
   --read-only           abort every request that is not GET, HEAD or OPTIONS,
                         and every WebSocket a page opens
   --allow-origin <origin>  keep the browser on this origin: abort requests to
@@ -94,6 +99,7 @@ export async function run(argv, io = {}) {
         coords: { type: 'string' },
         device: { type: 'string' },
         'storage-state': { type: 'string' },
+        persona: { type: 'string' },
         block: { type: 'string', multiple: true },
         'read-only': { type: 'boolean' },
         'allow-origin': { type: 'string', multiple: true },
@@ -131,6 +137,7 @@ export async function run(argv, io = {}) {
   catch (e) { errLog(`error: ${e.message}`); return 2; }
 
   if (values.help || !cmd) { log(USAGE); return values.help ? 0 : 2; }
+  if (values.persona !== undefined && cmd !== 'run') { errLog('error: --persona is for simman run'); return 2; }
   if (cmd === 'doctor') return doctor({ local: values.local, fix: values.fix }, { log });
   if (cmd === 'synthesize') {
     const { synthesizeCommand } = await import('./synthesize.mjs');
@@ -143,7 +150,11 @@ export async function run(argv, io = {}) {
   let loaded; let providers;
   try {
     loaded = loadScenario(file);
-    providers = resolveProviders({ flags: values });
+    // --persona: read and checked (the judge's own validator) before anything else that could start a browser.
+    // Its device and storage state sit between the flags and the config file (resolveBrowserOptions).
+    if (values.persona !== undefined && !values.persona) throw new Error('--persona needs a file path');
+    const persona = values.persona !== undefined ? loadRunPersona(values.persona) : null;
+    providers = resolveProviders({ flags: values, persona });
   } catch (e) {
     errLog(`error: ${e.message}`);
     return 2;
