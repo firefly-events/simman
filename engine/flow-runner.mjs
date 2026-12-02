@@ -663,6 +663,7 @@ export async function runFlow(page, scenario, binding, opts = {}) {
     stepsPassed: `${passed}/${total}`,
     posted: hasAllowedPost(networkState, blockState),
     ...(blockState?.blocked?.length ? { blocked: blockState.blocked } : {}),
+    ...(blockState?.blockedDropped ? { blockedDropped: blockState.blockedDropped } : {}),
     steps: report.map((r) => r.fatal ? r : {
       i: r.i,
       how: r.how,
@@ -797,7 +798,9 @@ export async function runActualFlow(options = {}) {
     }
     return await runFlow(page, scenario, overlay, opts);
   } finally {
-    if (context && blockState) await removeBlockRouting(context, blockState);
+    // Close the context, then the browser, with the policy still installed: removing it first would
+    // leave live pages running with no policy while they shut down.
+    if (context) await context.close().catch(() => {});
     await browser.close();
   }
 }
@@ -821,6 +824,7 @@ function blockedNavigationReport(scenario, binding, opts, blockState) {
     stepsPassed: `0/${steps.length}`,
     posted: false,
     blocked: blockState.blocked,
+    ...(blockState.blockedDropped ? { blockedDropped: blockState.blockedDropped } : {}),
     steps,
   };
 }
