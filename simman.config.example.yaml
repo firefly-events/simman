@@ -11,10 +11,11 @@
 # them an `endpoint` (that is rejected). `endpoint` is for local servers only.
 #
 # Per-role request settings (optional; an unset one is not sent at all):
-#   maxTokens:   output-token limit (default 2048)
-#   temperature: 0 to 2 (set 0 for repeatable grounding and verify answers)
+#   maxTokens:   output-token limit, 1 to 131072 (default 2048)
+#   temperature: 0 to 2, or 0 to 1 for anthropic (set 0 for repeatable grounding and verify answers)
 #   thinking:    google: a token budget or minimal|low|medium|high;
-#                anthropic: 0 (off) or a token budget; openai: minimal|low|medium|high
+#                anthropic: 0 (off) or a budget from 1024 to below maxTokens;
+#                openai: minimal|low|medium|high
 #
 # RECOMMENDED "best accuracy" hybrid (Slice 0): grounding/verify on a local Qwen-VL
 # (pixel-exact), synthesis on a hosted frontier model. Uncomment to use:

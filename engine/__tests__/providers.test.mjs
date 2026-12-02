@@ -221,3 +221,58 @@ test('an HTTP error with no readable reason gives the status alone', async () =>
   assert.equal(errorReason(JSON.stringify({ error: { type: 'a'.repeat(80) } })), null);
   assert.equal(errorReason(JSON.stringify({ error: { code: 'overloaded_error' } }), STAND_IN_KEY), 'overloaded_error');
 });
+
+// ── no piece of the key reaches the error text ──────────────────────────────────
+
+// Stand-in keys only: shaped like real ones, never valid.
+const GOOGLE_SHAPED = 'AIzaSyStandInKeyNotReal0123456789abcde'; // 39 characters
+const LONG_KEY = 'long-stand-in-key-NotReal-0123_' + 'x7Q2m9Zr4Lp8Vt3Wb6Nc1Hd5Kf0Gj2Ys'.repeat(3);
+
+test('a reason holding a fragment of the key is dropped, whatever its case or place', () => {
+  const cases = [
+    { key: GOOGLE_SHAPED, reason: 'bad_' + GOOGLE_SHAPED.slice(6, 30) }, // prefix + 24 key characters
+    { key: GOOGLE_SHAPED, reason: GOOGLE_SHAPED.toLowerCase() }, // the key in lower case
+    { key: GOOGLE_SHAPED, reason: GOOGLE_SHAPED.toUpperCase().slice(0, 20) }, // upper-case piece
+    { key: LONG_KEY, reason: 'e' + LONG_KEY.slice(20, 83) }, // 'e' + 63 characters of a long key
+    { key: LONG_KEY, reason: 'Ex_' + LONG_KEY.slice(40, 48) + '_tail' }, // 8 characters in the middle
+  ];
+  for (const { key, reason } of cases) {
+    assert.match(reason, /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/, 'the probe is a well-formed token');
+    for (const body of [{ error: { type: reason } }, { error: { code: reason } }, { error: { status: reason } }, { code: reason }, { type: reason }]) {
+      assert.equal(errorReason(JSON.stringify(body), key), null, JSON.stringify(body).slice(0, 40));
+    }
+  }
+});
+
+test('a fragment in code or type gives way to a clean field, never to the fragment', () => {
+  const frag = 'x_' + GOOGLE_SHAPED.slice(10, 30);
+  assert.equal(errorReason(JSON.stringify({ error: { code: frag, type: 'invalid_request_error' } }), GOOGLE_SHAPED), 'invalid_request_error');
+  assert.equal(errorReason(JSON.stringify({ code: frag, type: 'rate_limit_error' }), GOOGLE_SHAPED), 'rate_limit_error');
+  assert.equal(errorReason(JSON.stringify({ error: { type: frag }, type: frag }), GOOGLE_SHAPED), null);
+});
+
+test('a URL-encoded key in the body leaks nothing into the error text', async () => {
+  const key = 'Stand+In/Key=NotReal+0123/abcd=';
+  const encoded = encodeURIComponent(key);
+  const body = { error: { code: encoded, type: encoded, message: `key ${encoded}` }, code: encoded };
+  const { error } = await capture({ provider: 'anthropic', apiKey: key }, { status: 401, body });
+  assert.equal(error.message, 'anthropic HTTP 401');
+  for (const piece of [key, encoded, encoded.slice(0, 8)]) assert.equal(error.message.includes(piece), false);
+});
+
+test('an HTTP error through each adapter never holds a fragment of the key', async () => {
+  for (const provider of ['google', 'anthropic', 'openai']) {
+    const reason = 'bad_' + GOOGLE_SHAPED.slice(6, 30);
+    const { error } = await capture({ provider, apiKey: GOOGLE_SHAPED }, { status: 400, body: { error: { type: reason, code: reason, status: reason } } });
+    assert.equal(error.message, `${provider} HTTP 400`);
+    assert.equal(error.message.toLowerCase().includes(GOOGLE_SHAPED.slice(6, 14).toLowerCase()), false);
+  }
+});
+
+test('a success reply that is not JSON gives a fixed message with no body text', async () => {
+  for (const provider of ['google', 'anthropic', 'openai', 'mlx']) {
+    const { error } = await capture({ provider, apiKey: GOOGLE_SHAPED }, { status: 200, body: `${GOOGLE_SHAPED} is not json` });
+    assert.equal(error.message, `${provider === 'mlx' ? 'openai-compat' : provider} HTTP 200 (invalid JSON)`);
+    assert.equal(error.message.includes(GOOGLE_SHAPED.slice(0, 8)), false);
+  }
+});
