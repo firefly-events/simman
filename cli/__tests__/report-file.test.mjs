@@ -640,3 +640,41 @@ test('[PR 3 review] query values and credentials leave console text, wherever th
   assert.equal(redactUrl('http://u:SECRET7@bad%host/p?k=v#f'), 'http://bad%host/p?k=[REDACTED]');
   for (const [text] of cases) assert.ok(!/SECRET/.test(evidenceText(text)), text);
 });
+
+// ── PR 4 review: fragment pairs, every \p{C} code point, and the synthesis reply ─────────────────
+
+test('[PR 4 review] a fragment pair after a bracket, in //host#token= or bare, keeps its name only', () => {
+  const cases = [
+    ['cb http://h.test/(x)#access_token=SECRET1&t=2', 'cb http://h.test/(x)#access_token=REDACTED&t=REDACTED'],
+    ['redirect //h.test/cb#access_token=SECRET2 done', 'redirect //h.test/cb#access_token=REDACTED done'],
+    ['bare #k=SECRET3 end', 'bare #k=REDACTED end'],
+  ];
+  for (const [text, expected] of cases) assert.equal(evidenceText(text), expected, text);
+});
+
+test('[PR 4 review] console text loses private-use, unassigned and lone-surrogate code points', () => {
+  const odd = ['', '', '\u{F0000}', '\u{10FFFD}', '\u{E0080}', '͸', '\uD800', '\uDFFF'];
+  const out = evidenceText(`a${odd.join('')}b ${odd.join('x')}`);
+  assert.equal(out, `ab ${'x'.repeat(odd.length - 1)}`);
+  assert.ok(!/\p{C}/u.test(out));
+  assert.equal(evidenceText('ok: 👍 日本語 é'), 'ok: 👍 日本語 é');
+});
+
+test('[PR 4 review] a synthesis reply that echoes the key is redacted before it is kept or printed', async (t) => {
+  browserHarness(t);
+  keyEnv(t, CANARY);
+  let n = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    n++;
+    return { ok: true, json: async () => ({ choices: [{ message: { content: `not a plan: ${CANARY} ${CANARY.slice(2, 14).toUpperCase()}` } }] }) };
+  });
+  let error;
+  try {
+    await synthesize({ url: 'https://app.test', goal: 'open the page', withScreenshot: false, retries: 1, providerCfg: { provider: 'mlx', endpoint: 'http://127.0.0.1:9/v1/chat/completions' } });
+  } catch (e) { error = e; }
+  assert.ok(error, 'synthesis did not fail');
+  assert.equal(n, 2);
+  assert.match(error.lastRaw, /^not a plan: \[REDACTED\] \[REDACTED\]$/);
+  assertNoCanary('lastRaw', error.lastRaw);
+  assertNoCanary('the error message', error.message);
+});

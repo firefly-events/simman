@@ -109,10 +109,11 @@ Each step holds `action`, `result` (`"pass"` or `"fail"`), `basis` (`truth`, `na
 `page_errors[]`, `failed_requests[]` (`{ method, url, error }`, or `{ method, url, status }`
 for an HTTP status of 400 or more), `blocked[]` (`{ method, url }`) and `timing_ms`.
 Console messages and page errors are page-controlled text: each is cut to 500 characters, at
-most 50 are kept per step, control and invisible format characters (including tag characters,
-line and paragraph separators and variation selectors) are removed, and a URL inside one is
-redacted; then any query value or `user:password@` left in the text (a URL cut short by a
-bracket or a quote, a scheme-relative `//host/?q=`) is removed too. Every URL in the report has
+most 50 are kept per step, every control, format, private-use, unassigned or lone-surrogate code
+point (Unicode category C, which includes tag characters), line and paragraph separators and
+variation selectors are removed, and a URL inside one is redacted; then any query or fragment value
+or `user:password@` left in the text (a URL cut short by a bracket or a quote, a scheme-relative
+`//host/?q=` or `//host#access_token=`, a bare `#k=v`) is removed too. Every URL in the report has
 its credentials and fragment removed and every query value replaced, as in the `blocked` list,
 and is cut to 2,048 characters.
 

@@ -96,12 +96,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A provider error or a model reply that echoes a key no longer reaches a step's `why` or
   `actError`: every 8-character run of a key is replaced with `[REDACTED]`, the rule the
   HTTP error reason already used.
-- Under `--allow-origin`, speculation rules exposed by splitting a script's text node are
-  made inert too, and `document.write` / `document.writeln` refuse.
-- Console text in the run report also loses invisible format characters (tag characters,
-  line and paragraph separators, variation selectors and fillers), and any query value or
-  `user:password@` left after the URL pass. Request URLs in the report are cut to 2,048
-  characters.
+- Under `--allow-origin`, speculation rules are also made inert when they are exposed by
+  splitting a script's text node, by changing any child of a script (text or element, through
+  `replaceWith`, `before`, `after`, `insertAdjacentText`, `insertAdjacentHTML`, `outerText` or
+  `outerHTML`), or by putting a script in place of the document element through the doctype;
+  `document.write` / `document.writeln` refuse. No Chromium switch turns speculation rules off,
+  so this stays a page script, and README lists exactly the routes it covers.
+- `model_version` is kept only when it has a model name's shape and holds no piece of a key.
+- Console text in the run report also loses every code point of Unicode category C (format,
+  tag, private-use, unassigned and lone-surrogate code points), line and paragraph separators,
+  variation selectors and fillers, and any query or fragment value or `user:password@` left
+  after the URL pass. Request URLs in the report are cut to 2,048 characters.
+- The reply `simman synthesize` keeps and prints as `last model output` has any piece of a key
+  replaced.
 - The browser SimMan launches (for `simman run` and `simman synthesize`) gets the
   environment without any provider key variable, or any other variable whose name ends
   in `_API_KEY`. `browserEnv()` is exported for callers that launch their own.

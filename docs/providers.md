@@ -87,7 +87,7 @@ judge:     { provider: anthropic, model: claude-sonnet-4-6, temperature: 0, thin
 | --- | --- |
 | `text` | the reply text |
 | `usage` | `{ input_tokens, output_tokens }` as the provider reported them, or `null` when the response carried none. Output tokens include thinking tokens. Anthropic's input count includes cache reads and writes. |
-| `model_version` | the model version the provider reported (Google `modelVersion`, Anthropic and OpenAI `model`), or `null`. It can differ from the model requested. |
+| `model_version` | the model version the provider reported (Google `modelVersion`, Anthropic and OpenAI `model`), or `null`. It can differ from the model requested. Only a model name's shape is kept (letters, digits and `. _ : @ / -`, at most 128 characters, starting with a letter or digit); anything else, or a value holding any 8-character piece of a key, is `null`. |
 
 The engine reads `text` for grounding and verify. With an evidence sink that has a
 `usage(u)` method (`simman run --report` passes one), each provider call reports its
@@ -140,7 +140,8 @@ again without the body.
 Any other error a call throws (a network error, for example) has every 8-character run
 of a key replaced with `[REDACTED]` before it leaves `askVision`, and so has a reply's
 text where a run shows it (a step's `why`, or its `actError`): a reply or an error that
-echoes the key does not print it.
+echoes the key does not print it. The same holds for the reply `simman synthesize` keeps and
+prints as `last model output` when synthesis fails.
 
 ## Recommended local models
 

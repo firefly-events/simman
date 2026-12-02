@@ -183,13 +183,19 @@ host each; list the base URL's origin too). A request to any other origin is
 aborted and listed like any blocked request: a link to another port, a redirect
 to another host, a `goto` with an absolute URL. A popup or new tab that opens
 on another origin, or whose first navigation was aborted, is closed. Speculation
-rules are switched off: a rule set in the page, added by script through the DOM
-methods that insert nodes, set an element's text or split a text node, or named in a
-`Speculation-Rules` response header is made inert or refused before Chromium acts on
-it, and `document.write` and `document.writeln` refuse (they write markup the parser
-reads before any check can run). This is done by a script SimMan adds to every page,
-not by a browser switch, so a way of adding rules that it does not cover would not be
-caught.
+rules are made inert by a script SimMan adds to every page; no Chromium switch turns
+them off (none of the feature names tried, nor the "Preload pages" setting, did). The
+script covers a rule set written in the page's HTML, and one added or exposed by
+script through these routes only: `appendChild`, `insertBefore`, `replaceChild`,
+`append`, `prepend`, `before`, `after`, `replaceWith`, `replaceChildren`,
+`moveBefore`, `insertAdjacentElement`, `insertAdjacentText`, `insertAdjacentHTML`,
+`setHTMLUnsafe`, the `Range` methods `insertNode` and `surroundContents`,
+`Text.splitText`, the text methods `appendData`, `insertData` and `replaceData`, and
+the setters `textContent`, `innerHTML`, `outerHTML`, `innerText`, `outerText`, `text`,
+`data` and `nodeValue`, whether the change is to a script or to any child of one.
+`document.write` and `document.writeln` refuse, since the parser reads what they write
+before any check can run. A rule set named in a `Speculation-Rules` response header is
+refused. A route not listed here is not caught.
 
 Under `--read-only` the browser context SimMan creates blocks service workers.
 

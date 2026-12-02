@@ -264,17 +264,18 @@ export function evidenceUrl(url) {
 export const EVIDENCE_TEXT_LIMIT = 500;
 /** Most console messages, page errors or failed requests kept per step. */
 export const EVIDENCE_ENTRY_LIMIT = 50;
-// Every control (Cc; tab, CR and LF become a space first) and format character (Cf: bidirectional controls,
-// zero-width characters, the byte-order mark, the soft hyphen, the Arabic letter mark, the Mongolian vowel
-// separator, interlinear annotation marks and the tag characters that can spell hidden text), the line and
-// paragraph separators (Zl, Zp), the variation selectors, and the invisible fillers (combining grapheme
+// Every "other" code point (\p{C}: controls, where tab, CR and LF become a space first; format characters
+// such as bidirectional controls, zero-width characters, the byte-order mark, the soft hyphen and the tag
+// characters that can spell hidden text; lone surrogates; private-use and unassigned code points), the line
+// and paragraph separators (Zl, Zp), the variation selectors, and the invisible fillers (combining grapheme
 // joiner, Hangul fillers, Khmer inherent vowels, braille blank).
-const CONTROL_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u180B-\u180F\u034F\u115F\u1160\u17B4\u17B5\u2800\u3164\uFFA0]/gu;
+const CONTROL_RE = /[\p{C}\p{Zl}\p{Zp}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u180B-\u180F\u034F\u115F\u1160\u17B4\u17B5\u2800\u3164\uFFA0]/gu;
 const URL_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()[\]{}`]+/gi;
-// After the URL pass, over the whole text: a query pair anywhere (a URL cut short by a bracket, a quote or a
-// non-breaking space, a scheme-relative `//host/?q=`) keeps its name only, its value running to the next
-// `&`, `#`, `;` or ASCII space; and credentials before an `@` after `//` are removed.
-const QUERY_PAIR_RE = /([?&;][^=\s&#?;]+=)[^&#; ]*/g;
+// After the URL pass, over the whole text: a query or fragment pair anywhere (a URL cut short by a bracket, a
+// quote or a non-breaking space, a scheme-relative `//host/?q=` or `//host#access_token=`, a bare `#k=v`)
+// keeps its name only, its value running to the next `&`, `#`, `;` or ASCII space; and credentials before an
+// `@` after `//` are removed.
+const QUERY_PAIR_RE = /([?&;#][^=\s&#?;]+=)[^&#; ]*/g;
 const USERINFO_RE = /\/\/[^/\s@]+@/g;
 
 /**
@@ -374,12 +375,15 @@ export async function installRedirectGuard(context, page, state) {
  * context routing nor the Fetch domain sees the request. Under an origin allowlist this script runs in
  * every document before the page's own scripts: it turns every `<script type="speculationrules">` into an
  * inert script before Chromium reads it. A parser-inserted one is caught at the microtask checkpoint the
- * parser runs before preparing a script. A script-inserted one is caught in the DOM methods that insert
- * nodes (on Node, Element, Document, DocumentFragment, CharacterData and Range) and in the setters that
- * give an element its text (textContent, innerHTML, innerText, outerText, text, data, nodeValue): each
- * wrapper first checks the node it changes (or a text node's parent) and every node it inserts, so rules
- * added to an empty speculation-rules script already in the page are inert too; Text.splitText is wrapped the
- * same way (a script whose type was changed after insertion is checked when its text is split). The two
+ * parser runs before preparing a script. A script-inserted one is caught in the DOM methods that insert or
+ * move nodes (on Node, Element, Document, DocumentFragment, DocumentType, CharacterData and Range), in
+ * Text.splitText, and in the setters that give an element its content (textContent, innerHTML, outerHTML,
+ * innerText, outerText, text, data, nodeValue): each wrapper first checks the node it changes and that node's
+ * parent, then every node it inserts, so rules added to, or exposed in, a script already in the page (an empty
+ * one, or one whose type was set after insertion, through a text or an element child) are inert too.
+ * No Chromium switch turns speculation rules off: in Chromium 1248 (Playwright 1.64) every
+ * --disable-features and --disable-blink-features name tried, and the "Preload pages" preference, still
+ * prefetched, so this script is the only layer. A route it does not wrap is not caught. The two
  * routes that write markup into a parsing document, document.write and document.writeln (while the page
  * parses, or after document.open), refuse with a NotAllowedError: the parser runs no microtask checkpoint
  * while a script is on the stack, so a rule set written that way would be read before any check. Rules
@@ -391,7 +395,9 @@ export const SPECULATION_RULES_OFF = `(() => {
     if (n && n.nodeType === 1 && n.localName === 'script' && String(n.getAttribute('type') || '').trim().toLowerCase() === 'speculationrules') n.setAttribute('type', 'text/plain');
   };
   const sweep = (n) => { off(n); if (n && typeof n.querySelectorAll === 'function') for (const s of n.querySelectorAll('script')) off(s); };
-  const self = (n) => { if (n) { off(n); if (n.nodeType !== 1) off(n.parentNode); } };
+  // The node a method changes, and always its parent: changing any child of a script (a text node or an
+  // element) makes Chromium prepare the script again.
+  const self = (n) => { if (n) { off(n); off(n.parentNode); } };
   new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) sweep(n); })
     .observe(document, { childList: true, subtree: true });
   const define = (proto, name, make) => {
@@ -412,10 +418,11 @@ export const SPECULATION_RULES_OFF = `(() => {
       define(proto, name, (d) => (typeof d.set !== 'function' ? d : { ...d, set: function (v) { self(this); return d.set.call(this, v); } }));
     }
   };
-  wrap(Node.prototype, ['appendChild', 'insertBefore', 'replaceChild', 'moveBefore']);
-  wrap(Element.prototype, ['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren', 'insertAdjacentElement', 'insertAdjacentText', 'insertAdjacentHTML', 'setHTMLUnsafe']);
-  wrap(Document.prototype, ['append', 'prepend', 'replaceChildren']);
-  wrap(DocumentFragment.prototype, ['append', 'prepend', 'replaceChildren']);
+  wrap(Node.prototype, ['appendChild', 'insertBefore', 'replaceChild']);
+  wrap(Element.prototype, ['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren', 'moveBefore', 'insertAdjacentElement', 'insertAdjacentText', 'insertAdjacentHTML', 'setHTMLUnsafe']);
+  wrap(Document.prototype, ['append', 'prepend', 'replaceChildren', 'moveBefore']);
+  wrap(DocumentFragment.prototype, ['append', 'prepend', 'replaceChildren', 'moveBefore']);
+  wrap(DocumentType.prototype, ['before', 'after', 'replaceWith']);
   wrap(CharacterData.prototype, ['appendData', 'insertData', 'replaceData', 'before', 'after', 'replaceWith']);
   wrap(Range.prototype, ['insertNode', 'surroundContents'], (r) => r.startContainer);
   wrap(Text.prototype, ['splitText']);
@@ -424,7 +431,7 @@ export const SPECULATION_RULES_OFF = `(() => {
     Object.defineProperty(Document.prototype, name, { configurable: false, enumerable: true, writable: false, value: refuse });
   }
   setter(Node.prototype, ['textContent', 'nodeValue']);
-  setter(Element.prototype, ['innerHTML']);
+  setter(Element.prototype, ['innerHTML', 'outerHTML']);
   setter(HTMLElement.prototype, ['innerText', 'outerText']);
   setter(HTMLScriptElement.prototype, ['text']);
   setter(CharacterData.prototype, ['data']);
