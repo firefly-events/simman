@@ -31,8 +31,12 @@ Options:
   --coords <px|norm>    override the grounding coordinate convention
   --device <WxH[@scale][,touch]>  emulate a viewport/device context
   --storage-state <file>  load Playwright storage state from this path
-  --block <pattern>     abort matching requests (repeatable; * is a glob)
+  --block <pattern>     abort matching requests (repeatable; * is a glob;
+                        "POST <pattern>" or "!GET,HEAD <pattern>" names methods)
                         e.g. 390x844@3,touch
+  --read-only           abort every request that is not GET, HEAD or OPTIONS
+  --allow-origin <origin>  abort every request to another origin, and close a
+                        page or popup that opens on one (repeatable)
   --base-url <url>      override the scenario's baseUrl
   --no-headless         run with a visible browser
   --json                print the raw JSON report instead of the human summary
@@ -70,6 +74,8 @@ export async function run(argv, io = {}) {
         device: { type: 'string' },
         'storage-state': { type: 'string' },
         block: { type: 'string', multiple: true },
+        'read-only': { type: 'boolean' },
+        'allow-origin': { type: 'string', multiple: true },
         'base-url': { type: 'string' },
         headless: { type: 'boolean', default: true },
         json: { type: 'boolean', default: false },

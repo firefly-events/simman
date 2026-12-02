@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Method rules for `--block`.** A rule may name methods: `POST /api/orders`
+  aborts only a POST to a matching URL; `!GET,HEAD /api/` aborts every method
+  except those. A pattern with no method prefix matches every method, as before.
+- **`--read-only`** on `simman run` and `simman synthesize` (or `readOnly: true`
+  in the config) aborts every request whose method is not GET, HEAD or OPTIONS.
+  Routing is installed even with no `--block` pattern, blocked writes are listed
+  in the report's `blocked` array and cannot satisfy a truth, and the replay
+  command that `simman synthesize` prints carries the flag.
+- **`--allow-origin <origin>`** (repeatable, or `allowOrigin` in the config)
+  aborts every request to an origin that is not listed, in context routing and
+  in the redirect check, and closes a popup or new tab that opens on another
+  origin.
+
 - **Per-role `temperature` and `thinking`** in the config file. `thinking` takes each
   provider's own form: a token budget or a level for Google, a token budget (0 = off)
   for Anthropic, a level (`reasoning_effort`) for OpenAI. A value of the wrong form or
@@ -51,6 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request header only. A top-level `endpoint` is rejected unless some role uses a local
   provider. Tests assert the host, the empty query string and the header
   for each adapter.
+- The redirect check of request blocking also applies to the cross-origin redirect
+  of a CORS `fetch`, which Chromium reports as a new request with the same network
+  id rather than as a redirect hop.
 
 ## [0.2.0] - 2026-07-16
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { createServer } from 'node:http';
 import { runActualFlow, visionTap } from '../flow-runner.mjs';
-import { createBlockState, installBlockRouting, installRedirectGuard } from '../browser-context.mjs';
+import { allowOriginRule, createBlockState, installBlockRouting, installRedirectGuard, matchesBlockPattern, normalizeOrigin, READ_ONLY_RULE, removeBlockRouting } from '../browser-context.mjs';
 import { renderReport } from '../../cli/report.mjs';
 import { PHONE, COOKIE_SECRET, fixture, browserHarness, contextDevice, clickPlan, assertNoSecrets } from './phone-auth-block.helpers.mjs';
 
@@ -328,4 +328,341 @@ test('block: human summary counts blocked requests', () => {
   const text = renderReport({ scenario: 'x', flowPassed: false, stepsPassed: '0/1', steps: [],
     blocked: [{ method: 'POST', url: TARGET, i: 0, action: 'Submit order' }, { method: 'GET', url: TARGET, i: 0, action: 'Submit order' }] });
   assert.match(text, /(?:blocked\s*[:=]?\s*2|2\s+(?:requests?\s+)?blocked)/i);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Method rules, --read-only and the origin allowlist
+// ---------------------------------------------------------------------------------------------
+
+const WRITE_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE', 'patch'];
+const READ_METHODS = ['GET', 'HEAD', 'OPTIONS'];
+
+test('method rule: a rule that names a method aborts only that method on the same URL', async (t) => {
+  const h = browserHarness(t, { initialRequests: [{ url: TARGET, method: 'POST' }, { url: TARGET, method: 'GET' }, { url: TARGET, method: 'DELETE' }] });
+  const report = await runActualFlow({ ...emptyPlan, block: ['POST /api/orders'] });
+  assert.deepEqual(h.aborted, [{ url: TARGET, method: 'POST' }]);
+  assert.ok(h.continued.some((r) => r.url === TARGET && r.method === 'GET'));
+  assert.ok(h.continued.some((r) => r.url === TARGET && r.method === 'DELETE'));
+  assert.deepEqual(report.blocked, [{ method: 'POST', url: TARGET, i: null, action: 'navigation' }]);
+});
+
+test('method rule: a rule with no method still aborts every method, as before', async (t) => {
+  const methods = ['GET', 'POST', 'PUT', 'DELETE', 'HEAD', 'OPTIONS'];
+  const h = browserHarness(t, { initialRequests: methods.map((method) => ({ url: TARGET, method })) });
+  await runActualFlow({ ...emptyPlan, block: ['/api/orders'] });
+  assert.deepEqual(h.aborted.map((r) => r.method), methods);
+});
+
+test('method rule: spelling, lists, exclusions and method case', () => {
+  assert.equal(matchesBlockPattern('POST,PUT /api/orders', TARGET, 'PUT'), true);
+  assert.equal(matchesBlockPattern('POST,PUT /api/orders', TARGET, 'GET'), false);
+  assert.equal(matchesBlockPattern('POST /api/orders', TARGET, 'post'), true, 'request methods compare in upper case');
+  assert.equal(matchesBlockPattern('POST /api/other', TARGET, 'POST'), false, 'the URL pattern still has to match');
+  assert.equal(matchesBlockPattern('!GET app.test/api/*', TARGET, 'POST'), true);
+  assert.equal(matchesBlockPattern('!GET app.test/api/*', TARGET, 'GET'), false);
+  // No method known: an exclusion rule matches (fail closed), a plain method rule does not.
+  assert.equal(matchesBlockPattern('!GET *', TARGET), true);
+  assert.equal(matchesBlockPattern('POST *', TARGET), false);
+  // Patterns without a method prefix keep their meaning, whatever the method.
+  for (const method of ['GET', 'POST', undefined]) {
+    assert.equal(matchesBlockPattern('/api/orders', TARGET, method), true);
+    assert.equal(matchesBlockPattern('app.test/*/orders', TARGET, method), true);
+    assert.equal(matchesBlockPattern('post /api/orders', TARGET, method), false, 'a lower-case prefix is part of the URL pattern');
+  }
+});
+
+test('read-only: the rule aborts every method but GET, HEAD and OPTIONS, in any case', () => {
+  for (const method of READ_METHODS) assert.equal(matchesBlockPattern(READ_ONLY_RULE, TARGET, method), false, method);
+  for (const method of [...WRITE_METHODS, 'CONNECT', 'TRACE', 'PROPFIND', 'get-ish']) assert.equal(matchesBlockPattern(READ_ONLY_RULE, TARGET, method), true, method);
+});
+
+test('read-only: with no other pattern, routing is installed before the first navigation and only writes are aborted', async (t) => {
+  const h = browserHarness(t, { initialRequests: [...READ_METHODS, ...WRITE_METHODS].map((method) => ({ url: TARGET, method })) });
+  await runActualFlow({ ...emptyPlan, block: [READ_ONLY_RULE] });
+  assert.ok(h.routes.length > 0, 'no route was installed');
+  assert.ok(h.events.findIndex(([n]) => n === 'route') < h.events.findIndex(([n]) => n === 'goto'));
+  assert.deepEqual(h.aborted.map((r) => r.method), WRITE_METHODS);
+  for (const method of READ_METHODS) assert.ok(h.continued.some((r) => r.url === TARGET && r.method === method), method);
+  const firstGoto = h.events.find(([n]) => n === 'goto')[1];
+  assert.ok(h.continued.some((r) => r.url === firstGoto && r.method === 'GET'), 'the first navigation continued');
+});
+
+test('read-only: an aborted write is listed with its query redacted and cannot satisfy a truth', async (t) => {
+  const url = 'https://app.test/api/orders?token=private&mode=live';
+  const h = browserHarness(t, { actionRequests: [[{ url, method: 'POST' }, { url, method: 'GET' }]] });
+  const report = await runActualFlow({ ...clickPlan(TRUTH), block: [READ_ONLY_RULE] });
+  assert.deepEqual(h.aborted, [{ url, method: 'POST' }]);
+  assert.deepEqual(report.blocked, [{ method: 'POST', url: 'https://app.test/api/orders?token=REDACTED&mode=REDACTED', i: 0, action: 'Submit order' }]);
+  assert.equal(report.steps[0].truth, false, 'the aborted POST satisfied the truth');
+  assert.equal(report.steps[0].why, 'blocked');
+  assert.equal(report.flowPassed, false);
+  assert.doesNotMatch(JSON.stringify(report.blocked), /private/);
+});
+
+test('read-only: a GET truth on the same URL still holds while the POST is aborted', async (t) => {
+  browserHarness(t, { actionRequests: [[{ url: TARGET, method: 'POST' }, { url: TARGET, method: 'GET' }]] });
+  const report = await runActualFlow({ ...clickPlan({ kind: 'network', match: '/api/orders', method: 'GET' }), block: [READ_ONLY_RULE] });
+  assert.equal(report.steps[0].truth, true);
+  assert.equal(report.flowPassed, true);
+  assert.deepEqual(report.blocked.map((b) => b.method), ['POST']);
+});
+
+/** A loopback server that records what reaches it; `handle` may answer a path itself. */
+async function recordingServer(t, handle = () => false) {
+  const received = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      received.push({ url: req.url, method: req.method, body: Buffer.concat(chunks).toString() });
+      if (handle(req, res)) return;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html><body><p>fixture page</p></body></html>');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+  return { received, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+async function realContext(t) {
+  let browser;
+  try { browser = await chromium.launch(); } catch (error) { t.skip(`no browser: ${error.message}`); return null; }
+  t.after(() => browser.close());
+  return browser.newContext();
+}
+
+for (const status of [307, 308]) {
+  test(`[SEC] read-only: real Chromium never lets a POST answered with ${status} reach either server path`, async (t) => {
+    const s = await recordingServer(t, (req, res) => {
+      if (req.url === '/start') { res.writeHead(status, { location: '/destination?token=fixture-secret' }); res.end(); return true; }
+      return false;
+    });
+    const context = await realContext(t);
+    if (!context) return;
+    const page = await context.newPage();
+    const state = createBlockState([READ_ONLY_RULE]);
+    await installBlockRouting(context, state);
+    await installRedirectGuard(context, page, state);
+    await page.goto(`${s.origin}/`);
+    await page.evaluate(async () => { try { await fetch('/start', { method: 'POST', body: 'single-write' }); } catch {} });
+    assert.deepEqual(s.received.map((r) => `${r.method} ${r.url}`), ['GET /']);
+    assert.deepEqual(state.blocked.map((b) => [b.method, b.url]), [['POST', `${s.origin}/start`]]);
+    await context.close();
+  });
+
+  test(`[SEC] read-only: the redirect guard alone aborts the ${status} hop of a POST that was not routed`, async (t) => {
+    // No context routing here: the first POST reaches the server, as a request Playwright does not route
+    // would. The hop the ${status} asks for keeps its method, and the guard must abort it.
+    const s = await recordingServer(t, (req, res) => {
+      if (req.url === '/start') { res.writeHead(status, { location: '/destination?token=fixture-secret' }); res.end(); return true; }
+      return false;
+    });
+    const context = await realContext(t);
+    if (!context) return;
+    const page = await context.newPage();
+    const state = createBlockState([READ_ONLY_RULE], { i: 0, action: 'Submit' });
+    await installRedirectGuard(context, page, state);
+    await page.goto(`${s.origin}/`);
+    await page.evaluate(async () => { try { await fetch('/start', { method: 'POST', body: 'single-write' }); } catch {} });
+    assert.deepEqual(s.received.map((r) => `${r.method} ${r.url}`), ['GET /', 'POST /start'], 'the destination server saw the redirected POST');
+    assert.deepEqual(state.blocked, [{ method: 'POST', url: `${s.origin}/destination?token=REDACTED`, i: 0, action: 'Submit' }]);
+    await context.close();
+  });
+}
+
+test('[SEC] method rule: the redirect guard applies a method rule to a redirected hop', async (t) => {
+  const s = await recordingServer(t, (req, res) => {
+    if (req.url === '/start') { res.writeHead(307, { location: '/blocked?token=fixture-secret' }); res.end(); return true; }
+    return false;
+  });
+  const context = await realContext(t);
+  if (!context) return;
+  const page = await context.newPage();
+  const state = createBlockState(['POST /blocked']);
+  await installBlockRouting(context, state);
+  await installRedirectGuard(context, page, state);
+  await page.goto(`${s.origin}/`);
+  // The GET of the same path is not refused by the POST rule.
+  await page.evaluate(async () => { try { await fetch('/blocked'); } catch {} try { await fetch('/start', { method: 'POST', body: 'single-write' }); } catch {} });
+  assert.deepEqual(s.received.map((r) => `${r.method} ${r.url}`), ['GET /', 'GET /blocked', 'POST /start']);
+  assert.deepEqual(state.blocked.map((b) => [b.method, b.url]), [['POST', `${s.origin}/blocked?token=REDACTED`]]);
+  await context.close();
+});
+
+// [SEC MAJ-1] The origin allowlist. Server A is listed; server B, on another loopback port, is not.
+
+test('allowlist: origins are normalised and anything but an http(s) origin is refused', () => {
+  assert.equal(normalizeOrigin('http://127.0.0.1:4100/'), 'http://127.0.0.1:4100');
+  assert.equal(normalizeOrigin('HTTPS://App.Test:443'), 'https://app.test');
+  for (const bad of ['', 'app.test', 'file:///etc', 'ws://app.test', 'http://app.test/path', 'http://app.test/?q=1', 'http://user:pw@app.test', 'http://app.test/#x']) {
+    assert.throws(() => normalizeOrigin(bad), /invalid origin/, bad);
+  }
+  assert.throws(() => allowOriginRule([]), /at least one origin/);
+  const rule = allowOriginRule(['https://app.test', 'https://app.test/']);
+  assert.deepEqual(rule.allowOrigins, ['https://app.test']);
+  assert.equal(matchesBlockPattern(rule, 'https://app.test/api/orders', 'POST'), false);
+  assert.equal(matchesBlockPattern(rule, 'https://app.test:8443/x', 'GET'), true, 'another port is another origin');
+  assert.equal(matchesBlockPattern(rule, 'http://app.test/x', 'GET'), true, 'another scheme is another origin');
+  assert.equal(matchesBlockPattern(rule, 'https://cdn.test/app.js', 'GET'), true);
+});
+
+test('[SEC MAJ-1] allowlist: a request to an unlisted origin is aborted, listed and cannot satisfy a truth', async (t) => {
+  const h = browserHarness(t, { actionRequests: [[{ url: 'https://other.test/api/orders?id=7', method: 'GET' }, { url: 'https://app.test/api/list', method: 'GET' }]] });
+  const report = await runActualFlow({ ...clickPlan({ kind: 'network', match: 'other.test/api/orders' }), baseUrl: 'https://app.test', block: [allowOriginRule(['https://app.test'])] });
+  assert.deepEqual(h.aborted, [{ url: 'https://other.test/api/orders?id=7', method: 'GET' }]);
+  assert.ok(h.continued.some((r) => r.url === 'https://app.test/'), 'the listed origin was refused');
+  assert.ok(h.continued.some((r) => r.url === 'https://app.test/api/list'));
+  assert.deepEqual(report.blocked, [{ method: 'GET', url: 'https://other.test/api/orders?id=REDACTED', i: 0, action: 'Submit order' }]);
+  assert.equal(report.steps[0].truth, false);
+  assert.equal(report.steps[0].why, 'blocked');
+});
+
+test('[SEC MAJ-1] allowlist: real Chromium, a link click to another loopback port never reaches it', async (t) => {
+  const b = await recordingServer(t);
+  const a = await recordingServer(t, (req, res) => {
+    if (req.url !== '/') return false;
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><body><a id="out" href="${b.origin}/landing?token=fixture-secret">crawled link</a></body></html>`);
+    return true;
+  });
+  const context = await realContext(t);
+  if (!context) return;
+  const page = await context.newPage();
+  const state = createBlockState([allowOriginRule([a.origin])], { i: 2, action: 'Open the link' });
+  await installBlockRouting(context, state);
+  await installRedirectGuard(context, page, state);
+  await page.goto(`${a.origin}/`);
+  await page.click('#out').catch(() => {});
+  await page.waitForTimeout(300);
+  assert.deepEqual(b.received, [], 'the unlisted server saw a request');
+  assert.deepEqual(state.blocked, [{ method: 'GET', url: `${b.origin}/landing?token=REDACTED`, i: 2, action: 'Open the link' }]);
+  assert.equal(page.isClosed(), false, 'the page SimMan drives stays open');
+  assert.notEqual(new URL(page.url()).origin, b.origin);
+  await removeBlockRouting(context, state);
+  await context.close();
+});
+
+test('[SEC MAJ-1] allowlist: real Chromium, a 302 from the listed origin to an unlisted one is aborted in the redirect guard', async (t) => {
+  const b = await recordingServer(t);
+  const a = await recordingServer(t, (req, res) => {
+    if (req.url !== '/go') return false;
+    res.writeHead(302, { location: `${b.origin}/landing?token=fixture-secret` });
+    res.end();
+    return true;
+  });
+  const context = await realContext(t);
+  if (!context) return;
+  const page = await context.newPage();
+  const state = createBlockState([allowOriginRule([a.origin])]);
+  await installBlockRouting(context, state);
+  await installRedirectGuard(context, page, state);
+  await page.goto(`${a.origin}/`);
+  // A CORS fetch, a no-cors fetch (Chromium reports the two hops differently), then a navigation.
+  await page.evaluate(async () => { try { await fetch('/go'); } catch {} });
+  await page.evaluate(async () => { try { await fetch('/go', { mode: 'no-cors' }); } catch {} });
+  await page.goto(`${a.origin}/go`).catch(() => {});
+  assert.deepEqual(b.received, [], 'the unlisted server saw a request');
+  assert.deepEqual(a.received.map((r) => r.url), ['/', '/go', '/go', '/go']);
+  assert.deepEqual(state.blocked.map((x) => [x.method, x.url]), Array(3).fill(['GET', `${b.origin}/landing?token=REDACTED`]));
+  await context.close();
+});
+
+test('[SEC MAJ-1] allowlist: real Chromium, window.open on an unlisted origin is aborted and the popup is closed', async (t) => {
+  const b = await recordingServer(t);
+  const a = await recordingServer(t);
+  const context = await realContext(t);
+  if (!context) return;
+  const page = await context.newPage();
+  const state = createBlockState([allowOriginRule([a.origin])]);
+  await installBlockRouting(context, state);
+  await installRedirectGuard(context, page, state);
+  await page.goto(`${a.origin}/`);
+  const popup = context.waitForEvent('page');
+  await page.evaluate((url) => { window.open(url, '_blank'); }, `${b.origin}/popup?token=fixture-secret`);
+  const opened = await popup;
+  const until = Date.now() + 5000;
+  while (!opened.isClosed() && Date.now() < until) await page.waitForTimeout(50);
+  assert.equal(opened.isClosed(), true, 'the popup on the unlisted origin was not closed');
+  assert.deepEqual(b.received, [], 'the unlisted server saw a request');
+  assert.deepEqual(state.blocked.map((x) => [x.method, x.url]), [['GET', `${b.origin}/popup?token=REDACTED`]]);
+  assert.equal(page.isClosed(), false);
+  assert.deepEqual(context.pages(), [page]);
+  await context.close();
+});
+
+test('[SEC MAJ-1] allowlist: real Chromium, a popup on the listed origin stays open', async (t) => {
+  const a = await recordingServer(t);
+  const context = await realContext(t);
+  if (!context) return;
+  const page = await context.newPage();
+  const state = createBlockState([allowOriginRule([a.origin])]);
+  await installBlockRouting(context, state);
+  await installRedirectGuard(context, page, state);
+  await page.goto(`${a.origin}/`);
+  const popup = context.waitForEvent('page');
+  await page.evaluate((url) => { window.open(url, '_blank'); }, `${a.origin}/second`);
+  const opened = await popup;
+  await opened.waitForLoadState('domcontentloaded');
+  await page.waitForTimeout(200);
+  assert.equal(opened.isClosed(), false);
+  assert.deepEqual(state.blocked, []);
+  await context.close();
+});
+
+test('[SEC MAJ-1] allowlist: real Chromium run, a goto with an absolute URL to another loopback port is blocked and fails its step', async (t) => {
+  const b = await recordingServer(t);
+  const a = await recordingServer(t);
+  try { await (await chromium.launch()).close(); } catch (error) { t.skip(`no browser: ${error.message}`); return; }
+  // The verify call of a native step goes to a faked local model; nothing leaves the host.
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: '{"pass":true,"why":"shown"}' } }] }) }));
+  const report = await runActualFlow({
+    scenario: { id: 'foreign-goto', steps: [
+      { action: 'Open the listed page', expected: 'fixture page' },
+      { action: 'Open a page on another port', expected: 'fixture page' },
+    ] },
+    overlay: { scenario: 'foreign-goto', steps: [
+      { how: 'native', act: 'goto', args: { path: '/' }, truth: { kind: 'network', match: `${a.origin}/`, method: 'GET' } },
+      { how: 'native', act: 'goto', args: { url: `${b.origin}/landing?token=fixture-secret` }, truth: { kind: 'network', match: `${b.origin}/landing` } },
+    ] },
+    baseUrl: a.origin,
+    block: [allowOriginRule([a.origin])],
+  });
+  assert.deepEqual(b.received, [], 'the unlisted server saw a request');
+  assert.deepEqual(report.blocked, [{ method: 'GET', url: `${b.origin}/landing?token=REDACTED`, i: 1, action: 'Open a page on another port' }]);
+  assert.equal(report.steps[0].pass, true);
+  assert.equal(report.steps[1].acted, false);
+  assert.equal(report.steps[1].truth, false, 'the blocked navigation satisfied a truth');
+  assert.equal(report.steps[1].why, 'blocked');
+  assert.equal(report.flowPassed, false);
+});
+
+test('allowlist and read-only: a caller-owned page has every listener removed when the run returns', async (t) => {
+  const h = browserHarness(t);
+  await runActualFlow(emptyPlan);
+  await runActualFlow({ ...emptyPlan, page: h.page, block: [READ_ONLY_RULE, allowOriginRule(['https://app.test'])] });
+  assert.equal(h.page.listenerCount('framenavigated'), 0);
+  await h.dispatch({ url: 'https://other.test/write', method: 'POST' });
+  assert.deepEqual(h.aborted, []);
+});
+
+test('[SEC] block: real Chromium aborts a cross-origin CORS redirect hop to a blocked pattern', async (t) => {
+  const b = await recordingServer(t);
+  const a = await recordingServer(t, (req, res) => {
+    if (req.url !== '/go') return false;
+    res.writeHead(307, { location: `${b.origin}/blocked?token=fixture-secret` });
+    res.end();
+    return true;
+  });
+  const context = await realContext(t);
+  if (!context) return;
+  const page = await context.newPage();
+  const state = createBlockState(['/blocked']);
+  await installBlockRouting(context, state);
+  await installRedirectGuard(context, page, state);
+  await page.goto(`${a.origin}/`);
+  await page.evaluate(async () => { try { await fetch('/go'); } catch {} });
+  assert.deepEqual(b.received, [], 'the redirected hop reached the server');
+  assert.deepEqual(state.blocked.map((x) => [x.method, x.url]), [['GET', `${b.origin}/blocked?token=REDACTED`]]);
+  await context.close();
 });
