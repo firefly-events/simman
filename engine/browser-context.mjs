@@ -380,7 +380,12 @@ export async function installRedirectGuard(context, page, state) {
  * Text.splitText, and in the setters that give an element its content (textContent, innerHTML, outerHTML,
  * innerText, outerText, text, data, nodeValue): each wrapper first checks the node it changes and that node's
  * parent, then every node it inserts, so rules added to, or exposed in, a script already in the page (an empty
- * one, or one whose type was set after insertion, through a text or an element child) are inert too.
+ * one, or one whose type was set after insertion, through a text or an element child) are inert too. And a
+ * script's type can no longer become speculationrules once it exists: setAttribute, setAttributeNS,
+ * setAttributeNode(NS), NamedNodeMap setNamedItem(NS), the type setter and an Attr's value, nodeValue and
+ * textContent store text/plain instead (toggleAttribute cannot write that value; it re-checks the script). That
+ * closes the routes that retype an unstarted script and then change it in a way no wrapper sees (the editor's
+ * execCommand insertHTML into a contenteditable script).
  * No Chromium switch turns speculation rules off: in Chromium 1248 (Playwright 1.64) every
  * --disable-features and --disable-blink-features name tried, and the "Preload pages" preference, still
  * prefetched, so this script is the only layer. A route it does not wrap is not caught. The two
@@ -430,11 +435,38 @@ export const SPECULATION_RULES_OFF = `(() => {
     const refuse = { [name]() { throw new DOMException('document.' + name + ' is refused under an origin allowlist', 'NotAllowedError'); } }[name];
     Object.defineProperty(Document.prototype, name, { configurable: false, enumerable: true, writable: false, value: refuse });
   }
-  setter(Node.prototype, ['textContent', 'nodeValue']);
   setter(Element.prototype, ['innerHTML', 'outerHTML']);
   setter(HTMLElement.prototype, ['innerText', 'outerText']);
   setter(HTMLScriptElement.prototype, ['text']);
   setter(CharacterData.prototype, ['data']);
+  // A script's type can only become speculationrules through these: every one of them stores text/plain
+  // instead, so a connected, unstarted script is never retyped into a live rule set (a later change by a route
+  // no wrapper sees, such as the editor's execCommand, would otherwise prepare it).
+  const spec = (v) => String(v ?? '').trim().toLowerCase() === 'speculationrules';
+  const isScript = (el) => !!el && el.nodeType === 1 && el.localName === 'script';
+  const typeName = (name) => String(name ?? '').split(':').pop().toLowerCase() === 'type';
+  const tame = (el, name, v) => (isScript(el) && typeName(name) && spec(v) ? 'text/plain' : v);
+  const attrValue = Object.getOwnPropertyDescriptor(Attr.prototype, 'value');
+  const tameAttr = (el, attr) => { if (attr && attr.nodeType === 2 && isScript(el) && typeName(attr.name) && spec(attr.value)) attrValue.set.call(attr, 'text/plain'); };
+  const owners = new WeakMap();
+  define(Element.prototype, 'attributes', (d) => (typeof d.get !== 'function' ? d : { ...d, get: function () { const m = d.get.call(this); owners.set(m, this); return m; } }));
+  const method = (proto, name, make) => define(proto, name, (d) => (typeof d.value !== 'function' ? d : { ...d, value: make(d.value) }));
+  method(Element.prototype, 'setAttribute', (f) => function (name, value) { return f.call(this, name, tame(this, name, value)); });
+  method(Element.prototype, 'setAttributeNS', (f) => function (ns, name, value) { return f.call(this, ns, name, tame(this, name, value)); });
+  for (const n of ['setAttributeNode', 'setAttributeNodeNS']) method(Element.prototype, n, (f) => function (attr) { tameAttr(this, attr); return f.call(this, attr); });
+  method(Element.prototype, 'toggleAttribute', (f) => function (...args) { const r = f.apply(this, args); off(this); return r; });
+  for (const n of ['setNamedItem', 'setNamedItemNS']) method(NamedNodeMap.prototype, n, (f) => function (attr) { tameAttr(owners.get(this), attr); return f.call(this, attr); });
+  define(HTMLScriptElement.prototype, 'type', (d) => (typeof d.set !== 'function' ? d : { ...d, set: function (v) { return d.set.call(this, spec(v) ? 'text/plain' : v); } }));
+  // An Attr's value, nodeValue and textContent all set the attribute.
+  const attrSet = (d) => (typeof d.set !== 'function' ? d : { ...d, set: function (v) { return d.set.call(this, tame(this.ownerElement, this.name, v)); } });
+  define(Attr.prototype, 'value', attrSet);
+  for (const n of ['textContent', 'nodeValue']) {
+    define(Node.prototype, n, (d) => (typeof d.set !== 'function' ? d : { ...d, set: function (v) {
+      if (this && this.nodeType === 2) return d.set.call(this, tame(this.ownerElement, this.name, v));
+      self(this);
+      return d.set.call(this, v);
+    } }));
+  }
 })();`;
 
 /**

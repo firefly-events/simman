@@ -1,0 +1,206 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { JUDGE_USAGE, judgeCommand, parseImageArg } from '../judge.mjs';
+import { run } from '../run.mjs';
+
+// `simman judge` on the command line, on a fake provider (an injected `ask`). Nothing reaches the network.
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+const PNG2 = Buffer.concat([PNG, Buffer.from([1])]);
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+const KEY = 'stand-in-key-for-cli-tests-01';
+
+const DIR = mkdtempSync(join(tmpdir(), 'simman-judge-cli-'));
+after(() => rmSync(DIR, { recursive: true, force: true }));
+const put = (name, content) => { const p = join(DIR, name); writeFileSync(p, content); return p; };
+mkdirSync(join(DIR, 'shots'), { recursive: true });
+put('shots/home.png', PNG);
+put('shots/after.png', PNG2);
+const RUBRIC = put('rubric.yaml', `schema: 1
+scale: { min: 1, max: 5 }
+criteria:
+  - id: cleanliness
+    question: "Is the screen tidy?"
+    needs: [single-image]
+    stops: all
+    anchors: { 1: "No.", 3: "Mostly.", 5: "Yes." }
+  - id: feedback-recovery
+    question: "Can this user tell what happened?"
+    needs: [before-after]
+    stops: all
+    anchors: { 1: "No.", 3: "Partly.", 5: "Yes." }
+severity: { blocker: "evidence for a 1", major: "evidence for a 2 or 3", minor: "evidence for a 4" }
+applicability:
+  home:
+    loaded: { visitor: [cleanliness] }
+    saved: { visitor: [feedback-recovery] }
+`);
+const PERSONA = put('persona.yaml', `schema: 1
+id: visitor
+who: "A first-time visitor"
+knowledge: new
+goal: "Find out what the product does."
+tasks: { home: "Find where to sign up" }
+point_of_view: "You have never seen this product."
+`);
+const CONTEXT = '{"size":"desktop","scroll_stop":0,"condition":"light","build_sha":"0123abcd","extra":{"n":[1,2]}}';
+
+const reply = (scores) => JSON.stringify({ findings: [], scores });
+function fake(replies = [reply({ cleanliness: 4 })]) {
+  const calls = [];
+  return {
+    calls,
+    ask: async (b64, prompt, cfg, opts) => {
+      calls.push({ b64, prompt, cfg, opts });
+      const r = replies[Math.min(calls.length - 1, replies.length - 1)];
+      return { text: r, usage: { input_tokens: 400, output_tokens: 30 }, model_version: 'model-v1' };
+    },
+  };
+}
+
+const base = (over = {}) => {
+  const o = { images: [join(DIR, 'shots', 'home.png')], '--rubric': RUBRIC, '--persona': PERSONA, '--view': 'home', '--page-state': 'loaded', '--context': CONTEXT, '--build-id': 'abc1234', ...over };
+  return [...o.images, ...Object.entries(o).filter(([k, v]) => k !== 'images' && v !== null).flat()];
+};
+
+async function cli(argv, { replies, env = { GEMINI_API_KEY: KEY } } = {}) {
+  const f = fake(replies);
+  const out = [], err = [];
+  const code = await judgeCommand(argv, { log: (s) => out.push(String(s)), errLog: (s) => err.push(String(s)) }, { env, ask: f.ask, sleep: async () => {}, cwd: DIR });
+  let report = null;
+  try { report = JSON.parse(out.join('\n')); } catch { /* none */ }
+  return { code, out: out.join('\n'), err: err.join('\n'), report, calls: f.calls };
+}
+
+test('command line: --view and --page-state select the row, --context is copied verbatim, --build-id is simman_sha', async () => {
+  const r = await cli(base({ '--session': 'baseline-1' }));
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.report.context, JSON.parse(CONTEXT));
+  assert.equal(r.report.simman_sha, 'abc1234');
+  assert.equal(r.report.session, 'baseline-1');
+  assert.equal(r.report.view, 'home');
+  assert.equal(r.report.page_state, 'loaded');
+  assert.deepEqual(r.report.cells.map((c) => c.criterion), ['cleanliness']);
+  assert.equal(r.calls.length, 5, 'five asks by default');
+  const none = await cli(base());
+  assert.equal(none.report.session, null);
+});
+
+test('command line: images carry roles (role=path; a bare path is the subject), each with its path and SHA-256', async () => {
+  assert.deepEqual(parseImageArg('a.png'), { role: 'subject', path: 'a.png' });
+  assert.deepEqual(parseImageArg('before=x/a.png'), { role: 'before', path: 'x/a.png' });
+  assert.deepEqual(parseImageArg('odd=name.png'), { role: 'subject', path: 'odd=name.png' });
+  const r = await cli(base({ images: ['before=shots/home.png', 'after=shots/after.png'], '--page-state': 'saved', '--image-root': DIR }), { replies: [reply({ 'feedback-recovery': 3 })] });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.report.images, [{ role: 'before', path: 'shots/home.png', sha256: sha(PNG) }, { role: 'after', path: 'shots/after.png', sha256: sha(PNG2) }]);
+  assert.equal(r.calls[0].b64.length, 2);
+  for (const images of [['before=shots/home.png'], ['shots/home.png', 'after=shots/after.png'], ['shots/home.png', 'shots/after.png']]) {
+    const bad = await cli(base({ images, '--image-root': DIR }));
+    assert.equal(bad.code, 2);
+    assert.match(bad.err, /give one subject image, or one before= and one after= image/);
+    assert.equal(bad.calls.length, 0);
+  }
+});
+
+test('command line: --report writes the report too (0600); a path that exists is refused before any call', async () => {
+  const file = join(DIR, 'report.json');
+  const r = await cli(base({ '--report': file }));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), r.report);
+  const again = await cli(base({ '--report': file }));
+  assert.equal(again.code, 2);
+  assert.match(again.err, /--report: .* already exists/);
+  assert.equal(again.calls.length, 0);
+});
+
+test('command line: every required flag is required; a usage error exits 2 with no call and no report', async () => {
+  for (const flag of ['--rubric', '--persona', '--view', '--page-state', '--context', '--build-id']) {
+    const r = await cli(base({ [flag]: null }));
+    assert.equal(r.code, 2, flag);
+    assert.match(r.err, new RegExp(`${flag} is required`));
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.report, null);
+  }
+  const cases = [
+    [base({ images: [] }), /an image path is required/],
+    [base({ '--asks': '0' }), /--asks must be a whole number from 1 to 20/],
+    [base({ '--asks': '21' }), /--asks must be/],
+    [base({ '--context': '[1,2]' }), /--context must be a JSON object/],
+    [base({ '--context': '{nope' }), /--context is not JSON/],
+    [base({ '--context': '{"scroll_stop":-1}' }), /scroll_stop must be a whole number/],
+    [base({ '--context': '{"size":"Big Screen"}' }), /--context size: "Big Screen" is not an id/],
+    [base({ '--build-id': 'not a sha!' }), /--build-id takes/],
+    [base({ '--view': 'Home Page' }), /--view: "Home Page" is not an id/],
+    [base({ '--view': 'settings' }), /no applicability row for view "settings"/],
+    [base({ '--provider': 'elsewhere' }), /--provider must be one of/],
+    [[...base(), '--unknown-flag'], /Unknown option '--unknown-flag'/],
+    [base({ images: [join(DIR, 'missing.png')] }), /cannot read image .*missing\.png \(ENOENT\)/],
+    [base({ images: [RUBRIC] }), /is not a PNG file/],
+  ];
+  for (const [argv, want] of cases) {
+    const r = await cli(argv);
+    assert.equal(r.code, 2, String(want));
+    assert.match(r.err, want);
+    assert.equal(r.calls.length, 0);
+  }
+});
+
+test('command line: a broken rubric or persona exits 2 naming the file and the fault, with no provider call', async () => {
+  const brokenRubric = put('broken-rubric.yaml', readFileSync(RUBRIC, 'utf8').replace('loaded: { visitor: [cleanliness] }', 'loaded: { visitor: [tidiness] }'));
+  const r1 = await cli(base({ '--rubric': brokenRubric }));
+  assert.equal(r1.code, 2);
+  assert.ok(r1.err.includes(brokenRubric), r1.err);
+  assert.match(r1.err, /applicability\.home\.loaded\.visitor: unknown criterion id "tidiness"/);
+  assert.equal(r1.calls.length, 0);
+  const brokenPersona = put('broken-persona.yaml', readFileSync(PERSONA, 'utf8').replace('schema: 1\n', ''));
+  const r2 = await cli(base({ '--persona': brokenPersona }));
+  assert.equal(r2.code, 2);
+  assert.ok(r2.err.includes(brokenPersona));
+  assert.match(r2.err, /persona: schema is required/);
+  assert.equal(r2.calls.length, 0);
+});
+
+test('command line: no key for the judge role exits 2 before any call; --provider and the config\'s judge role pick the provider', async () => {
+  const r = await cli(base(), { env: {} });
+  assert.equal(r.code, 2);
+  assert.match(r.err, /missing API key for the judge role \(google\)/);
+  assert.equal(r.calls.length, 0);
+  const cfg = put('judge-config.yaml', 'judge:\n  provider: anthropic\n  model: claude-sonnet-4-6\n  temperature: 0.3\n  maxTokens: 3000\n');
+  const a = await cli(base({ '--config': cfg }), { env: { ANTHROPIC_API_KEY: KEY } });
+  assert.equal(a.code, 0, a.err);
+  assert.equal(a.calls[0].cfg.provider, 'anthropic');
+  assert.deepEqual(a.report.model.requested, 'claude-sonnet-4-6');
+  assert.deepEqual(a.report.request, { temperature: 0.3, thinking: null, max_output_tokens: 3000, structured_output: false });
+  const o = await cli(base({ '--provider': 'openai' }), { env: { OPENAI_API_KEY: KEY } });
+  assert.equal(o.calls[0].cfg.provider, 'openai');
+  assert.equal(o.report.request.structured_output, true);
+});
+
+test('command line: exit 1 when no ask got a valid reply; a low score changes no exit code', async () => {
+  const none = await cli(base({ '--asks': '2' }), { replies: ['no'] });
+  assert.equal(none.code, 1);
+  assert.equal(none.calls.length, 8);
+  assert.equal(none.report.cells[0].status, 'unscored');
+  const low = await cli(base(), { replies: [reply({ cleanliness: 1 })] });
+  assert.equal(low.code, 0);
+  assert.equal(low.report.cells[0].median, 1);
+});
+
+test('command line: `simman judge` is dispatched by the CLI and listed in its usage; --help prints the judge usage', async () => {
+  const out = [];
+  assert.equal(await run(['--help'], { log: (s) => out.push(s), errLog: (s) => out.push(s) }), 0);
+  assert.match(out.join('\n'), /simman judge <image>\.\.\. --rubric <file> --persona <file> --view <id>/);
+  const help = [];
+  assert.equal(await run(['judge', '--help'], { log: (s) => help.push(s), errLog: (s) => help.push(s) }), 0);
+  assert.equal(help.join('\n'), JUDGE_USAGE);
+  const err = [];
+  assert.equal(await run(['judge', '--rubric', RUBRIC], { log: () => {}, errLog: (s) => err.push(s) }), 2);
+  assert.match(err.join('\n'), /an image path is required/);
+  assert.ok(!existsSync(join(DIR, 'shots', 'home.png.report')));
+});
