@@ -22,7 +22,7 @@
  * Exports (library surface):
  *   locate(page, label, fullPage, opts) → { found, ix, iy, W, H, raw }
  *   verify(page, expected, opts)        → { pass, why }
- *   settle(page)                        → Promise<void>
+ *   settle(page, limitMs?)              → Promise<void>
  *   visionTap(page, label, opts)        → { found, clicked, topmost, ... }
  *   native(page, step, opts)            → Promise<void>
  *   runFlow(page, scenario, binding, opts) → RunReport
@@ -44,7 +44,7 @@
  */
 
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, readlink, realpath, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { askVision, providerKeys, redactKey, resolveProviderConfig } from './providers.mjs';
@@ -150,8 +150,18 @@ function waitForIdle(page, opts = {}) {
 
 // ─── DOM settle ──────────────────────────────────────────────────────────────
 
-export async function settle(page) {
-  await page.evaluate(async () => {
+/** The longest one settle waits, timed in Node: the page's own clock and frames may never come. */
+export const SETTLE_LIMIT_MS = 10000;
+
+/**
+ * Wait until the page's height has held for 1.2 s (at most 7 s by the page's clock). The wait runs in the page and
+ * leans on its requestAnimationFrame and performance.now, which a page can replace; a timer in Node ends it after
+ * `limitMs` whatever the page does, and the step goes on.
+ */
+export async function settle(page, limitMs = SETTLE_LIMIT_MS) {
+  const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : SETTLE_LIMIT_MS;
+  let timer;
+  const work = page.evaluate(async () => {
     const t0 = performance.now(); let last = -1, since = performance.now();
     while (performance.now() - t0 < 7000) {
       const h = document.body.scrollHeight;
@@ -160,6 +170,11 @@ export async function settle(page) {
       await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 80)));
     }
   }).catch(() => {});
+  try {
+    await Promise.race([work, new Promise((r) => { timer = setTimeout(r, ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ─── Vision LOCATE ────────────────────────────────────────────────────────────
@@ -469,7 +484,7 @@ export async function native(page, step, opts = {}) {
         const current = page.viewportSize?.() || opts.viewport || DEFAULTS.viewport;
         await page.setViewportSize({ width: args.width ?? current.width, height: args.height ?? current.height });
       }
-      await settle(page);
+      await settle(page, opts.settleLimitMs);
       await mkdir(opts.capturesDir, { recursive: true });
       const file = join(opts.capturesDir, `${args.name}.png`);
       await writeFile(file, await page.screenshot({ fullPage: !viewportOnly }));
@@ -491,6 +506,15 @@ export async function native(page, step, opts = {}) {
 // With a rubric and a persona each stored image is then judged (engine/judge.mjs) and its report written as
 // <index>.judge.json beside it. A judge result, a judge error or a file the judge cannot read is recorded in
 // the step and never changes its result: the step passes when every image was written.
+//
+// The folder <captures>/<name> must be a folder (not a link) owned by this user that group and others cannot
+// write; it is created with mode 0700 when missing. Its device and inode are kept. Each file is created (mode 0600,
+// never over an existing file, never through a link at its own name), and before anything is written into it the
+// new file must be in that same folder: on Linux the descriptor's own path (/proc/self/fd) must be
+// <real folder path>/<file>, elsewhere the file at the path must be the one opened, and the folder must still have
+// its device and inode. If the folder was swapped (for a link, or for another folder) the new, empty file is
+// removed and the step fails. Each stop's scroll position { top, scrollHeight, clientHeight }, as the page reported
+// it, is kept in the step's look entry (`scroll`), so a page whose range is faked shows in the step.
 
 /** Scroll the document to stop `f`; runs in the page. Returns the position it set and the heights it used. */
 function scrollToStop(f) {
@@ -502,15 +526,80 @@ function scrollToStop(f) {
   return { top, scrollHeight, clientHeight };
 }
 
-/** Create `file` (it must not exist; a symbolic link is not followed) with mode 0600 and write `data`. */
-async function writeNew(file, data) {
-  const fh = await open(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+/** A number the page reported, or null. */
+const pageNumber = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** The look's folder is no longer the folder that was checked: the step fails. */
+class LookFolderError extends Error {}
+
+/**
+ * The look's folder: created (mode 0700) when missing; it must then be a folder, not a link, owned by this user
+ * with no group or other write bit. Returns { dir, real, name, dev, ino } (real: its real path).
+ */
+async function lookFolder(capturesDir, name) {
+  const dir = join(capturesDir, name);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const st = await lstat(dir, { bigint: true });
+  if (!st.isDirectory()) throw new Error(`look: ${name} in the captures directory is not a folder`);
+  if (typeof process.getuid === 'function' && st.uid !== BigInt(process.getuid())) {
+    throw new Error(`look: ${name} in the captures directory is not owned by this user`);
+  }
+  if ((st.mode & 0o022n) !== 0n) throw new Error(`look: ${name} in the captures directory can be written by group or others`);
+  const real = await realpath(dir);
+  const again = await lstat(real, { bigint: true });
+  if (again.dev !== st.dev || again.ino !== st.ino) throw new LookFolderError(`look: the folder ${name} changed during the step`);
+  return { dir, real, name, dev: st.dev, ino: st.ino };
+}
+
+/** Is the file just opened (held: its fstat; own: its /proc/self/fd path or null) in the look's folder? */
+async function inLookFolder(folder, base, held, own) {
+  if (own !== null) {
+    if (own !== join(folder.real, base)) return false;
+  } else {
+    let at;
+    try { at = await lstat(join(folder.dir, base), { bigint: true }); } catch { return false; }
+    if (at.dev !== held.dev || at.ino !== held.ino) return false;
+  }
+  let st;
+  try { st = await lstat(folder.dir, { bigint: true }); } catch { return false; }
+  return st.isDirectory() && st.dev === folder.dev && st.ino === folder.ino;
+}
+
+/** Remove the file at `path` only if it is still the file that was opened (same device and inode). */
+async function removeOpened(path, held) {
   try {
-    await fh.chmod(0o600);
-    await fh.writeFile(data);
+    const at = await lstat(path, { bigint: true });
+    if (at.isFile() && at.dev === held.dev && at.ino === held.ino) await unlink(path);
+  } catch { /* already gone */ }
+}
+
+/**
+ * Create <folder>/<base> (it must not exist; a link at that name is not followed) with mode 0600, check that it was
+ * created in the look's folder (inLookFolder), and only then write `data`. A file created anywhere else is removed,
+ * still empty, and a LookFolderError is thrown. Returns the file's path.
+ */
+async function writeInLookFolder(folder, base, data) {
+  const file = join(folder.dir, base);
+  const fh = await open(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+  let held;
+  let own = null;
+  let placed = false;
+  try {
+    held = await fh.stat({ bigint: true });
+    try { own = await readlink(`/proc/self/fd/${fh.fd}`); } catch { own = null; }
+    placed = await inLookFolder(folder, base, held, own);
+    if (placed) {
+      await fh.chmod(0o600);
+      await fh.writeFile(data);
+    }
   } finally {
     await fh.close();
   }
+  if (!placed) {
+    await removeOpened(own ?? file, held);
+    throw new LookFolderError(`look: the folder ${folder.name} changed during the step; ${base} was not written`);
+  }
+  return file;
 }
 
 function viewportOf(page, opts = {}) {
@@ -531,34 +620,35 @@ export async function look(page, args, opts = {}) {
   if (problem) throw new Error(`look ${problem}`);
   if (!opts.capturesDir) throw new Error('look needs a captures directory (--captures <dir>)');
   const before = viewportOf(page);
-  const dir = join(opts.capturesDir, args.name);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (!(await lstat(dir)).isDirectory()) throw new Error(`look: ${args.name} in the captures directory is not a folder`);
+  const folder = await lookFolder(opts.capturesDir, args.name);
 
   const images = [];
+  const scroll = [];
   const shots = [];
   for (let k = 0; k < args.stops.length; k++) {
     const f = args.stops[k];
     await page.evaluate(scrollToStop, f);
-    await settle(page);
-    await page.evaluate(scrollToStop, f);
+    await settle(page, opts.settleLimitMs);
+    const at = await page.evaluate(scrollToStop, f);
     const shot = await page.screenshot({ fullPage: false });
-    const file = join(dir, `${k}.png`);
-    await writeNew(file, shot);
-    images.push(file);
+    images.push(await writeInLookFolder(folder, `${k}.png`, shot));
+    scroll.push({ top: pageNumber(at?.top), scrollHeight: pageNumber(at?.scrollHeight), clientHeight: pageNumber(at?.clientHeight) });
     shots.push(shot);
   }
   const after = viewportOf(page);
   if (before && after && (before.width !== after.width || before.height !== after.height)) {
     throw new Error('look: the viewport size changed during the step');
   }
-  const out = { images };
-  if (args.rubric !== undefined) out.judge = await judgeLook(dir, shots, args, opts);
+  const out = { images, scroll };
+  if (args.rubric !== undefined) out.judge = await judgeLook(folder, shots, args, opts);
   return { look: out };
 }
 
-/** Judge each stored image of a look; one entry per stop, never a throw. */
-async function judgeLook(dir, shots, args, opts) {
+/**
+ * Judge each stored image of a look; one entry per stop. No judge behaviour throws; only a folder that changed
+ * while a report was written does (LookFolderError), and that fails the step.
+ */
+async function judgeLook(folder, shots, args, opts) {
   const keys = runKeys(opts);
   let rubric;
   let persona;
@@ -595,10 +685,10 @@ async function judgeLook(dir, shots, args, opts) {
         ...(typeof deps.sleep === 'function' ? { sleep: deps.sleep } : {}),
         ...(typeof deps.now === 'function' ? { now: deps.now } : {}),
       });
-      const file = join(dir, `${k}.judge.json`);
-      await writeNew(file, `${redactKey(JSON.stringify(report, null, 2), keys)}\n`);
+      const file = await writeInLookFolder(folder, `${k}.judge.json`, `${redactKey(JSON.stringify(report, null, 2), keys)}\n`);
       out.push({ stop: k, report: file, cells: report.cells.length, scored: report.cells.filter((c) => c.status === 'scored').length });
     } catch (e) {
+      if (e instanceof LookFolderError) throw e;
       out.push({ stop: k, report: null, error: judgeErrorLine(e, keys) });
     }
   }

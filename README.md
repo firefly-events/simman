@@ -120,15 +120,20 @@ A scenario is one authored YAML — `id`, optional `baseUrl`, and `steps` of
 
 Use `--device WxH[@scale][,touch]` to run in a complete browser device context;
 for example, `--device 390x844@3,touch`. The same value can be set as
-`device` in the config file. CLI flags take precedence over config, then
+`device` in the config file or in a persona (`--persona <file>`, see below). The
+order is: the CLI flag, then the persona, then the config file, then
 `VIEWPORT_W`/`VIEWPORT_H`, then the 1280x800 desktop default. Touch contexts use
 touchscreen taps and grounded coordinates remain CSS pixels at any scale.
 
+`simman run <scenario> --persona <file>` takes the device and, when the file names
+one, the storage state from a persona file (the same file `simman judge --persona`
+reads; see `docs/judge.md` and `scenarios/example-persona.yaml`).
+
 ### Signed-in browser state
 
-Pass `--storage-state path/to/state.json`, or set `storageState` in the config,
-to load Playwright authentication state. The CLI value replaces the config
-value. SimMan validates the file before browser/model work and reports only its
+Pass `--storage-state path/to/state.json`, or set `storageState` in the config
+or `storage_state` in a persona, to load Playwright authentication state. The CLI
+value replaces the persona's, which replaces the config value. SimMan validates the file before browser/model work and reports only its
 path; cookies and local-storage tokens are never included in reports, captures,
 plans, or errors.
 

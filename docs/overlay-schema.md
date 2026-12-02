@@ -96,10 +96,19 @@ In a scenario file the viewport option is written beside the name:
   top, 1 the bottom, 0.5 halfway. The page then settles (as before a capture), the same stop is
   applied again with the settled heights, and one PNG of the visible viewport is taken. A page
   that scrolls inside its own container does not move: the stop is a position of the document.
+  A settle ends after at most 10 seconds, timed outside the page, even when the page never lets
+  its own frames or clock run.
 - **File names.** A stop is named by its index in the list, never by its value:
   `stops: [0, 0.5, 1]` stores `<--captures>/<name>/0.png`, `1.png` and `2.png`. The folder is
-  created (mode 0700) when missing; each file is created with mode 0600 and must not exist yet,
-  so an image is never overwritten and a symbolic link is never followed.
+  created (mode 0700) when missing; it must be a folder, not a link, owned by the user running
+  SimMan, that group and others cannot write. Each file is created with mode 0600 and must not
+  exist yet, so an image is never overwritten and a link at the file's own name is never
+  followed. The file is opened through the folder's path, so after each open SimMan checks that
+  the new file is in that same folder (on Linux by the descriptor's own path in /proc, elsewhere
+  by the file's device and inode) and that the folder still has the device and inode it had at
+  the start. If the folder was swapped during the look (for a link or for another folder), the
+  new file, still empty, is removed and the step fails before anything is written into it. The
+  same holds for each `<index>.judge.json`.
 - **Viewport.** The viewport size is never set; every image is the device's viewport (from
   `--device`). If the size after the step differs from the size before it, the step fails.
 - **Judging (optional).** With `rubric` and `persona` (file paths; a relative path is read from
@@ -113,9 +122,11 @@ In a scenario file the viewport option is written beside the name:
   no key (with `--skip-verify` and no `vision` step, the run makes no provider call).
 - **The result.** A look step passes when every image was written. Scores, unscored cells, a
   judge error or a rubric that does not select any criterion are recorded in the step's `look`
-  entry on stdout (`images`, and `judge[]` with `{ stop, report, cells, scored }` or
+  entry on stdout (`images`, `scroll`, and `judge[]` with `{ stop, report, cells, scored }` or
   `{ stop, report: null, error }`) and never change the step's result, `flowPassed` or the exit
-  code. A look is never sent to the vision verifier. Each provider call of the judge is counted
+  code. `scroll` holds one `{ top, scrollHeight, clientHeight }` per stop, as the page reported
+  them when its image was taken (a value that is not a finite number is `null`): a page whose
+  scroll range is faked, or that scrolls inside its own container, shows there. A look is never sent to the vision verifier. Each provider call of the judge is counted
   in the run report's `usage`.
 - A look is a step's act only; it is refused as a `setup` primitive.
 

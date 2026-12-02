@@ -1,0 +1,18 @@
+# Example persona (schema 1) for scenarios/example.yaml. A persona is data: who the user is, what they know,
+# what they want and, per view, their task. `simman run --persona <file>` takes the browser's device (and, if the
+# file names one, a storage-state file) from it; an explicit --device or --storage-state still wins, and the
+# persona beats the config file. In a judge prompt (`simman judge --persona`) the persona is a header only: the
+# criterion questions are the same for every persona. See docs/judge.md.
+#
+#   simman run scenarios/example.yaml --persona scenarios/example-persona.yaml --base-url <your app>
+schema: 1
+id: phone-poster
+who: "Someone who posts short updates from a phone"
+knowledge: returning
+goal: "Publish a short post in a few taps."
+tasks:
+  compose: "Write a caption and publish the post"
+size: phone
+device: "390x844@3,touch"
+point_of_view: "You post a few times a week and expect the caption box and the Post button to be easy to find."
+storage_state: null

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`simman run --persona <file>`** takes the browser's device and, when the file names one,
+  its storage state from a persona file (schema 1, the file `simman judge --persona` reads,
+  with the same checks). The order for both is: an explicit flag, then the persona, then the
+  config file, then `VIEWPORT_W`/`VIEWPORT_H` (device only), then the 1280x800 default. A
+  relative `storage_state` is read from the persona file's folder. A broken persona file exits
+  2 before any browser starts. `resolveBrowserOptions` takes `persona`. In a judge prompt the
+  persona stays a header only. `scenarios/example-persona.yaml` is an example for
+  `scenarios/example.yaml`. See `docs/judge.md`.
+- **A look step records each stop's scroll position** (`scroll`: `{ top, scrollHeight,
+  clientHeight }` per stop) in its `look` entry on stdout.
+
 - **A `look` act** stores one viewport-sized PNG per scroll stop:
   `do: { look: <name>, stops: [0, 0.5, 1] }` scrolls the document to
   `f × (scrollHeight − clientHeight)` for each stop `f`, settles, and writes
@@ -96,6 +107,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which are set, by name only. A key for OpenAI or Anthropic alone now passes.
 
 ### Changed
+
+- **A look's folder must stay the folder that was checked.** It must be a folder owned by
+  the user running SimMan that group and others cannot write. After each file is opened,
+  SimMan checks that it is in that folder and that the folder has the same device and inode;
+  a folder swapped during the look (for a link or another folder) fails the step and the new,
+  empty file is removed.
+- **`settle` is bounded outside the page** (10 s by default; `settle(page, limitMs)`), so a page
+  that stops its own frames or clock cannot hang a capture or a look.
 
 - **Each hosted provider has its own default model.** `--provider anthropic` now asks
   for `claude-sonnet-4-6` and `--provider openai` for `gpt-4o`; previously every hosted
