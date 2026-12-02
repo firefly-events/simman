@@ -11,8 +11,8 @@
  * stderr or the file has every piece of a key replaced.
  */
 import { parseArgs } from 'node:util';
-import { chmodSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve as resolvePath } from 'node:path';
+import { closeSync, constants, fchmodSync, fstatSync, openSync, readSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import {
   DEFAULT_ASKS, IMAGE_ROLES, JudgeError, MAX_ASKS, judgeImages, loadPersonaFile, loadRubricFile,
 } from '../engine/judge.mjs';
@@ -55,6 +55,45 @@ const BUILD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
 const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CONTEXT_MAX = 4096;
 const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+
+const code = (e) => (e && typeof e.code === 'string' ? ` (${e.code})` : '');
+
+/**
+ * Read one image safely: under --image-root the path must be relative, hold no `..` and resolve (symlinks
+ * followed) inside the root; the file is opened without following a final symlink and without blocking (a FIFO
+ * or a device opens and is then refused), and only a regular file of at most IMAGE_MAX_BYTES is read.
+ */
+export function readImage(path, root) {
+  let at = path;
+  if (root) {
+    if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) throw new JudgeError(`image ${path}: under --image-root an image path is relative and stays inside the root`);
+    let realRoot;
+    try { realRoot = realpathSync(root); } catch (e) { throw new JudgeError(`--image-root ${root} cannot be read${code(e)}`); }
+    at = join(realRoot, path);
+    let real;
+    try { real = realpathSync(at); } catch (e) { throw new JudgeError(`cannot read image ${path}${code(e)}`); }
+    if (!real.startsWith(realRoot + sep)) throw new JudgeError(`image ${path} resolves outside --image-root`);
+  }
+  let fd;
+  try { fd = openSync(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch (e) {
+    throw new JudgeError(`cannot read image ${path}${e?.code === 'ELOOP' ? ' (a symbolic link)' : code(e)}`);
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new JudgeError(`image ${path} is not a regular file`);
+    if (st.size > IMAGE_MAX_BYTES) throw new JudgeError(`image ${path} is larger than ${IMAGE_MAX_BYTES} bytes`);
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = readSync(fd, buf, off, st.size - off, off);
+      if (n === 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** `role=path`, or a bare path (the subject). */
 export function parseImageArg(arg) {
@@ -132,9 +171,6 @@ export async function judgeCommand(argv, io = {}, deps = {}) {
     if (values.report !== undefined) {
       if (!values.report) throw new JudgeError('--report needs a file path');
       reportFile = resolvePath(values.report);
-      let exists = true;
-      try { lstatSync(reportFile); } catch { exists = false; }
-      if (exists) throw new JudgeError(`--report: ${values.report} already exists`);
     }
 
     // The rubric and the persona, before anything else that could lead to a call.
@@ -143,16 +179,8 @@ export async function judgeCommand(argv, io = {}, deps = {}) {
 
     const root = values['image-root'];
     const images = positionals.map(parseImageArg).map((im) => {
-      const at = root && !isAbsolute(im.path) ? join(root, im.path) : im.path;
-      let bytes;
-      try {
-        bytes = readFileSync(at);
-      } catch (e) {
-        throw new JudgeError(`cannot read image ${im.path}${e && e.code ? ` (${e.code})` : ''}`);
-      }
-      if (bytes.length > IMAGE_MAX_BYTES) throw new JudgeError(`image ${im.path} is larger than ${IMAGE_MAX_BYTES} bytes`);
       if (!IMAGE_ROLES.includes(im.role)) throw new JudgeError(`image role must be one of ${IMAGE_ROLES.join(' | ')}`);
-      return { role: im.role, path: im.path, bytes };
+      return { role: im.role, path: im.path, bytes: readImage(im.path, root) };
     });
 
     let providers;
@@ -167,25 +195,44 @@ export async function judgeCommand(argv, io = {}, deps = {}) {
       throw new JudgeError(`missing API key for the judge role (${config.provider}); set its key variable, or use --local`);
     }
 
-    const { report, validAsks, asked } = await judgeImages({
-      images, rubric, persona, view: values.view, pageState: values['page-state'], context,
-      buildId: values['build-id'], session: values.session ?? null, config, asks, env,
-      ...(deps.ask ? { ask: deps.ask } : {}),
-      ...(deps.sleep ? { sleep: deps.sleep } : {}),
-      ...(deps.now ? { now: deps.now } : {}),
-      onAskError: (line) => errLog(line),
-    });
-    const json = `${JSON.stringify(report, null, 2)}\n`;
+    // The report file is created (exclusively, 0600) before the first call, so a path that cannot be written
+    // fails before any spend; it is removed again if the run ends without a report.
+    let reportFd = null;
     if (reportFile) {
       try {
-        writeFileSync(reportFile, redactKey(json, keys), { mode: 0o600, flag: 'wx' });
-        chmodSync(reportFile, 0o600);
+        reportFd = openSync(reportFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        fchmodSync(reportFd, 0o600);
       } catch (e) {
-        throw new JudgeError(`--report: cannot write ${values.report} (${e?.code || 'error'})`);
+        throw new JudgeError(`--report: ${e?.code === 'EEXIST' ? `${values.report} already exists` : `cannot create ${values.report}${code(e)}`}`);
       }
     }
-    log(json.trimEnd());
-    return asked > 0 && validAsks === 0 ? 1 : 0;
+    try {
+      const { report, validAsks, asked } = await judgeImages({
+        images, rubric, persona, view: values.view, pageState: values['page-state'], context,
+        buildId: values['build-id'], session: values.session ?? null, config, asks, env,
+        ...(deps.ask ? { ask: deps.ask } : {}),
+        ...(deps.sleep ? { sleep: deps.sleep } : {}),
+        ...(deps.now ? { now: deps.now } : {}),
+        onAskError: (line) => errLog(line),
+      });
+      const json = `${JSON.stringify(report, null, 2)}\n`;
+      if (reportFd !== null) {
+        try {
+          writeSync(reportFd, redactKey(json, keys));
+          closeSync(reportFd);
+          reportFd = null;
+        } catch (e) {
+          throw new JudgeError(`--report: cannot write ${values.report}${code(e)}`);
+        }
+      }
+      log(json.trimEnd());
+      return asked > 0 && validAsks === 0 ? 1 : 0;
+    } finally {
+      if (reportFd !== null) {
+        try { closeSync(reportFd); } catch { /* closed */ }
+        try { unlinkSync(reportFile); } catch { /* gone */ }
+      }
+    }
   } catch (e) {
     // Only a JudgeError's message is known to be safe to print.
     errLog(e instanceof JudgeError ? `error: ${e.message}` : 'error: judge failed');

@@ -215,11 +215,15 @@ script through these routes only: `appendChild`, `insertBefore`, `replaceChild`,
 `Text.splitText`, the text methods `appendData`, `insertData` and `replaceData`, and
 the setters `textContent`, `innerHTML`, `outerHTML`, `innerText`, `outerText`, `text`,
 `data` and `nodeValue`, whether the change is to a script or to any child of one. A
-script's type cannot become `speculationrules` once the script exists: `setAttribute`,
-`setAttributeNS`, `setAttributeNode`, `setAttributeNodeNS`, the attribute map's
+script whose type is changed to `speculationrules` after it exists is set back to
+`text/plain`: right after the write for `setAttribute`, `setAttributeNS`,
+`setAttributeNode`, `setAttributeNodeNS`, `toggleAttribute`, the attribute map's
 `setNamedItem` and `setNamedItemNS`, the `type` setter, and an attribute node's `value`,
-`nodeValue` and `textContent` store `text/plain` instead, so a later edit to such a script
-(the editor's `execCommand`, for example) cannot start a rule set.
+`nodeValue` and `textContent` (the stored attribute is read after the write, so a value
+that converts differently each time or a map from another frame makes no difference), and
+at the next microtask for any other route that changes the attribute. A change to such a
+script by a route no wrapper sees, in the same task as a retype by such a route, is not
+caught.
 `document.write` and `document.writeln` refuse, since the parser reads what they write
 before any check can run. A rule set named in a `Speculation-Rules` response header is
 refused. A route not listed here is not caught.

@@ -204,3 +204,74 @@ test('command line: `simman judge` is dispatched by the CLI and listed in its us
   assert.match(err.join('\n'), /an image path is required/);
   assert.ok(!existsSync(join(DIR, 'shots', 'home.png.report')));
 });
+
+test('file safety: a FIFO, a device, a symlink and an oversize file are refused before they are read, with no call', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { symlinkSync, truncateSync } = await import('node:fs');
+  const fifo = join(DIR, 'shots', 'pipe.png');
+  assert.equal(spawnSync('mkfifo', [fifo]).status, 0);
+  symlinkSync(join(DIR, 'shots', 'home.png'), join(DIR, 'shots', 'link.png'));
+  const big = put('shots/big.png', PNG);
+  truncateSync(big, 21 * 1024 * 1024);
+  const cases = [
+    [fifo, /is not a regular file/],
+    ['/dev/zero', /is not a regular file/],
+    [join(DIR, 'shots', 'link.png'), /cannot read image .*link\.png \(a symbolic link\)/],
+    [big, /is larger than 20971520 bytes/],
+  ];
+  for (const [image, want] of cases) {
+    const started = Date.now();
+    const r = await cli(base({ images: [image] }));
+    assert.equal(r.code, 2, image);
+    assert.match(r.err, want);
+    assert.equal(r.calls.length, 0);
+    assert.ok(Date.now() - started < 5000, `${image} took ${Date.now() - started} ms`);
+  }
+});
+
+test('file safety: under --image-root a path stays inside the root (no ../, no absolute path, no symlink out)', async () => {
+  const { mkdirSync: mk, symlinkSync } = await import('node:fs');
+  const root = join(DIR, 'root');
+  mk(join(root, 'in'), { recursive: true });
+  writeFileSync(join(root, 'in', 'ok.png'), PNG);
+  put('outside.png', PNG);
+  symlinkSync(DIR, join(root, 'out-dir'));
+  symlinkSync(join(DIR, 'outside.png'), join(root, 'out.png'));
+  const ok = await cli(base({ images: ['in/ok.png'], '--image-root': root }));
+  assert.equal(ok.code, 0, ok.err);
+  assert.equal(ok.report.images[0].path, 'in/ok.png');
+  const cases = [
+    ['../outside.png', /stays inside the root/],
+    ['in/../../outside.png', /stays inside the root/],
+    [join(DIR, 'outside.png'), /stays inside the root/],
+    ['out-dir/outside.png', /resolves outside --image-root/],
+    ['out.png', /resolves outside --image-root/],
+  ];
+  for (const [image, want] of cases) {
+    const r = await cli(base({ images: [image], '--image-root': root }));
+    assert.equal(r.code, 2, image);
+    assert.match(r.err, want);
+    assert.equal(r.calls.length, 0, image);
+  }
+});
+
+test('file safety: the --report file is created before the first call; a missing folder fails with no call; a later error removes it', async () => {
+  const missing = await cli(base({ '--report': join(DIR, 'no-such-folder', 'r.json') }));
+  assert.equal(missing.code, 2);
+  assert.match(missing.err, /--report: cannot create .*r\.json \(ENOENT\)/);
+  assert.equal(missing.calls.length, 0);
+  const seen = [];
+  const f = join(DIR, 'early.json');
+  const out = [], err = [];
+  const code = await judgeCommand(base({ '--report': f }), { log: (s) => out.push(s), errLog: (s) => err.push(s) }, {
+    env: { GEMINI_API_KEY: KEY }, sleep: async () => {}, cwd: DIR,
+    ask: async () => { seen.push(existsSync(f) && (statSync(f).mode & 0o777)); return { text: reply({ cleanliness: 4 }), usage: { input_tokens: 400, output_tokens: 30 }, model_version: 'm' }; },
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(seen[0], 0o600, 'the report file existed, 0600, at the first call');
+  const gone = join(DIR, 'gone.json');
+  const r = await cli(base({ '--report': gone, '--view': 'settings' }));
+  assert.equal(r.code, 2);
+  assert.match(r.err, /no applicability row/);
+  assert.ok(!existsSync(gone), 'the report file of a failed run was left behind');
+});
