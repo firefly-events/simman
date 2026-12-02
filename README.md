@@ -141,34 +141,46 @@ satisfy a network truth signal. Synthesis applies the same device, state, and
 block protections during exploration and approved execution.
 
 A rule may name methods: `POST /api/orders` aborts only a POST to a matching
-URL, so a page can still poll `GET /api/orders`. Methods are upper case and
-comma-separated (`POST,PUT,DELETE /api/`); a leading `!` means every method
-except those listed (`!GET /api/`). A pattern with no method prefix matches
-every method, as before.
+URL, so a page can still poll `GET /api/orders`. Methods are comma-separated
+(`POST, PUT, DELETE /api/`), in any case; a leading `!` means every method
+except those listed (`!GET /api/`). A pattern with no space matches every
+method, as before. A rule that holds a space but is not `<methods> <pattern>`
+is refused before the run starts.
 
 `--read-only` (or `readOnly: true` in config) aborts every request whose method
-is not GET, HEAD or OPTIONS, on every URL. It needs no `--block` pattern and
-adds to any you give; a config `readOnly: true` cannot be turned off from the
-command line. `simman synthesize --read-only` applies it to exploration and to
-the approved run, and its replay command carries `--read-only`.
+is not GET, HEAD or OPTIONS, on every URL, and refuses every WebSocket a page
+opens. It needs no `--block` pattern and adds to any you give; a config
+`readOnly: true` cannot be turned off from the command line. `simman synthesize
+--read-only` applies it to exploration and to the approved run, and its replay
+command carries `--read-only`.
 
 `--allow-origin <origin>` (repeatable, or an `allowOrigin` list in config)
-confines the browser to the listed origins (`http(s)://host[:port]`; list the
-base URL's origin too). Every request to another origin is aborted and listed
-like any blocked request: a link to another port, a redirect to another host,
-a `goto` with an absolute URL. A popup or new tab that opens on another origin
-is closed.
+confines the browser to the listed origins (`http(s)://host[:port]`, one exact
+host each; list the base URL's origin too). A request to any other origin is
+aborted and listed like any blocked request: a link to another port, a redirect
+to another host, a `goto` with an absolute URL. A popup or new tab that opens
+on another origin, or whose first navigation was aborted, is closed. Speculation
+rules are switched off, so no prefetch or prerender reaches another origin.
 
-What the policy covers: requests from every page of the browser context go
-through context routing, and the redirect hops of the page SimMan drives are
-checked again before they leave (a 307 or 308 keeps the method, so a redirected
-POST is still a POST). With `--allow-origin`, popups and new tabs get the same
-redirect check from the moment their page event arrives; a redirect chain that
-starts before that is outside it, and such a page is closed when it lands on
-another origin. Without `--allow-origin`, popup redirects and other separate
-targets are outside the redirect check; their direct requests still use
-context routing. Service-worker traffic and WebSocket frames are outside this
-policy.
+Where the rules are applied:
+
+- Context routing, for every request of every page in the run's context.
+- A redirect check on each page, for redirect hops, which routing does not see.
+- A browser-level backstop (the Fetch domain on the browser target), for every
+  request of every page, popup, iframe and dedicated, shared or service worker
+  in the run's browser, initial requests and redirect hops alike, including
+  beacons and keepalive requests sent while a page goes away.
+- WebSocket routing, for the sockets pages open: a socket is checked as method
+  `WEBSOCKET` (so `--read-only` refuses it and `!GET,WEBSOCKET *` would allow it)
+  and against the allowlist by its page origin.
+- When SimMan launches the browser, it closes it with the policy still in place,
+  so a page gets no unprotected moment while it shuts down.
+
+What stays outside: WebSockets opened by a worker (dedicated, shared or
+service), and the frames sent over a socket the rules allowed. With a page you
+pass in yourself, the backstop applies to the whole browser while the run lasts,
+and the policy is removed when the run returns. At most 500 blocked requests are
+listed; the report counts the rest in `blockedDropped`.
 
 Truth signals are user-defined — declare your own app's ground truth per step:
 

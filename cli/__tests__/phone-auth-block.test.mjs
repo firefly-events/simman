@@ -281,3 +281,42 @@ test('CLI help documents --read-only, --allow-origin and the method rule', async
   assert.match(help, /GET, HEAD or OPTIONS/);
   assert.match(help, /POST <pattern>/);
 });
+
+test('CLI method rules: any case and spaces after commas work; a rule with a space that is not a method rule exits 2', async (t) => {
+  const f = fixture(t), c = captureIO();
+  const h = browserHarness(t, { initialRequests: [{ url: ORDERS, method: 'POST' }, { url: ORDERS, method: 'GET' }, { url: ORDERS, method: 'DELETE' }] });
+  assert.equal(await run(args(f, ['--block', 'post /api/orders', '--block', '!get, head,options app.test/api/x']), c.io), 0, c.err.join('\n'));
+  assert.deepEqual(h.aborted.map((r) => r.method), ['POST']);
+  for (const bad of ['POST /api orders', 'POST, /api']) {
+    const g = fixture(t), d = captureIO(), h2 = browserHarness(t);
+    assert.equal(await run(args(g, ['--block', bad]), d.io), 2, bad);
+    assert.match(d.err.join('\n'), /invalid block rule/);
+    assert.equal(h2.contexts.length, 0);
+  }
+  const g = fixture(t), d = captureIO(), h3 = browserHarness(t);
+  g.writeConfig({ block: ['Post /api/orders x'] });
+  assert.equal(await run(args(g), d.io), 2);
+  assert.match(d.err.join('\n'), /invalid block rule/);
+  assert.equal(h3.contexts.length, 0);
+});
+
+for (const [label, value] of [['an empty list', []], ['null', null]]) {
+  test(`CLI allowOrigin ${label} in the config exits 2 and says to omit it`, async (t) => {
+    const f = fixture(t), h = browserHarness(t), c = captureIO();
+    f.writeConfig({ allowOrigin: value });
+    assert.equal(await run(args(f), c.io), 2);
+    assert.match(c.err.join('\n'), /omit it for no allowlist/);
+    assert.equal(h.contexts.length, 0);
+  });
+}
+
+for (const bad of ['http://*', 'https://*.app.test']) {
+  test(`CLI an origin with a wildcard (${bad}) exits 2, from the flag and from the config`, async (t) => {
+    const f = fixture(t), h = browserHarness(t), c = captureIO();
+    assert.equal(await run(args(f, ['--allow-origin', bad]), c.io), 2);
+    assert.match(c.err.join('\n'), /wildcard/);
+    f.writeConfig({ allowOrigin: [bad] });
+    assert.equal(await run(args(f), c.io), 2);
+    assert.equal(h.contexts.length, 0);
+  });
+}

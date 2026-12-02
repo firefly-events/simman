@@ -227,7 +227,11 @@ export async function synthesize({
     err.lastRaw = lastRaw.slice(0, 1200);
     throw err;
   } finally {
-    if (context) await removeBlockRouting(context, blockState);
-    if (browser) await browser.close();
+    // A browser this call launched is closed with the policy still installed (no unprotected
+    // shutdown window); a caller's page gets its policy removed and stays usable.
+    if (browser) {
+      if (context) await context.close().catch(() => {});
+      await browser.close();
+    } else if (context) await removeBlockRouting(context, blockState);
   }
 }

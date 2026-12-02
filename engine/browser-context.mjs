@@ -38,11 +38,16 @@ export function storageStateError(path) {
 /** The rule `--read-only` adds: abort every method except GET, HEAD and OPTIONS, on every URL. */
 export const READ_ONLY_RULE = '!GET,HEAD,OPTIONS *';
 
-// A rule is `<pattern>` (every method, as before) or `<METHODS> <pattern>`: upper-case method names,
-// comma-separated, optionally led by `!` for "every method except these". A URL holds no space, so a
-// pattern with no method prefix keeps its meaning.
-const METHOD_RULE_RE = /^(!?)([A-Z]+(?:,[A-Z]+)*)\s+(\S.*)$/;
+// A rule is `<pattern>` (every method, as before) or `<METHODS> <pattern>`: method names in any case,
+// comma-separated (spaces allowed around commas), optionally led by `!` for "every method except these".
+// A URL holds no space, so a rule with no space is a URL pattern exactly as before; a rule with a space
+// must be a method rule, and anything else is refused rather than read as a URL that never matches.
+const METHOD_RULE_RE = /^(!?)\s*([A-Za-z][A-Za-z-]*(?:\s*,\s*[A-Za-z][A-Za-z-]*)*)\s+(\S+)$/;
 const ORIGIN_RULE = Symbol('simman.allowOrigins');
+/** At most this many entries are kept in `blocked`; the rest are counted in `blockedDropped`. */
+export const BLOCKED_LIMIT = 500;
+/** The method a WebSocket is checked as: `--read-only` refuses it, and `!GET,WEBSOCKET *` would allow it. */
+export const WEBSOCKET_METHOD = 'WEBSOCKET';
 
 /**
  * A rule that aborts every request whose URL origin is not one of `origins`. It is an object, not a
@@ -57,6 +62,7 @@ export function allowOriginRule(origins) {
 /** `scheme://host[:port]` of an http(s) origin, or an error naming the value. */
 export function normalizeOrigin(value) {
   const text = String(value ?? '').trim();
+  if (text.includes('*')) throw new Error(`invalid origin "${text}"; an origin is one exact host, with no wildcard`);
   let url;
   try { url = new URL(text); } catch { throw new Error(`invalid origin "${text}"; expected http(s)://<host>[:<port>]`); }
   if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password ||
@@ -70,15 +76,34 @@ export function isOriginRule(rule) {
   return !!rule && typeof rule === 'object' && rule[ORIGIN_RULE] === true;
 }
 
+/** The origin of a URL, with ws: and wss: read as http: and https: (a socket's page origin). */
 function originOf(url) {
-  try { return new URL(String(url)).origin; } catch { return null; }
+  try {
+    const u = new URL(String(url));
+    if (u.protocol === 'ws:') u.protocol = 'http:';
+    else if (u.protocol === 'wss:') u.protocol = 'https:';
+    return u.origin;
+  } catch { return null; }
 }
 
-function parseRule(rule) {
+/**
+ * Parse a string rule: `{ pattern, methods, except }`, `methods` upper-cased or null. Throws on a rule
+ * that holds a space but is not `<METHODS> <pattern>`.
+ */
+export function parseBlockRule(rule) {
   const source = String(rule);
-  const m = METHOD_RULE_RE.exec(source);
-  if (!m) return { pattern: source, methods: null, except: false };
-  return { pattern: m[3], methods: m[2].split(','), except: m[1] === '!' };
+  const trimmed = source.trim();
+  if (!/\s/.test(trimmed)) return { pattern: source, methods: null, except: false };
+  const m = METHOD_RULE_RE.exec(trimmed);
+  if (!m) {
+    throw new Error(`invalid block rule "${source}": use a URL pattern with no spaces, or "<METHODS> <pattern>" such as "POST /api/orders" or "!GET,HEAD *"`);
+  }
+  return { pattern: m[3], methods: m[2].split(',').map((x) => x.trim().toUpperCase()), except: m[1] === '!' };
+}
+
+/** Throws unless every rule is an origin rule or a string that parses. */
+export function validateBlockRules(rules) {
+  for (const rule of rules) if (!isOriginRule(rule)) parseBlockRule(rule);
 }
 
 function matchesUrlPattern(source, url) {
@@ -94,7 +119,7 @@ function matchesUrlPattern(source, url) {
  */
 export function matchesBlockPattern(rule, url, method) {
   if (isOriginRule(rule)) return !rule.allowOrigins.includes(originOf(url));
-  const { pattern, methods, except } = parseRule(rule);
+  const { pattern, methods, except } = parseBlockRule(rule);
   if (methods) {
     const listed = method !== undefined && method !== null && methods.includes(String(method).toUpperCase());
     if (except ? listed : !listed) return false;
@@ -103,11 +128,32 @@ export function matchesBlockPattern(rule, url, method) {
 }
 
 export function createBlockState(patterns = [], initial = { i: null, action: 'navigation' }) {
-  return {
-    patterns: Array.isArray(patterns) ? patterns.filter((p) => p !== undefined) : [],
+  const rules = Array.isArray(patterns) ? patterns.filter((p) => p !== undefined) : [];
+  validateBlockRules(rules);
+  const seen = new WeakSet();
+  const state = {
+    patterns: rules,
     blocked: [],
-    blockedRequests: new WeakSet(),
-    blockedRequestKeys: new Set(),
+    blockedDropped: 0,
+    // A request is "blocked" for truths and the posted flag when the rules refuse it, whichever layer
+    // stopped it (context routing, the redirect guard or the browser-level backstop) and however many
+    // were stopped: the rules are fixed for the run, so nothing here grows with the traffic.
+    blockedRequests: {
+      add: (request) => { if (request && typeof request === 'object') seen.add(request); },
+      has: (request) => {
+        if (!request || typeof request !== 'object') return false;
+        if (seen.has(request)) return true;
+        try { return blocks(state, request.url(), request.method()); } catch { return false; }
+      },
+    },
+    blockedRequestKeys: {
+      add: () => {},
+      has: (key) => {
+        const text = String(key);
+        const at = text.indexOf(' ');
+        return at > 0 && blocks(state, text.slice(at + 1), text.slice(0, at));
+      },
+    },
     active: initial,
     installed: false,
     handler: null,
@@ -117,7 +163,10 @@ export function createBlockState(patterns = [], initial = { i: null, action: 'na
     pageHandler: null,
     watched: new Map(),
     removed: false,
+    backstop: null,
+    socketHandler: null,
   };
+  return state;
 }
 
 function blocks(state, url, method) {
@@ -177,6 +226,7 @@ function requestKey(method, url) { return `${method} ${url}`; }
 function recordBlocked(state, method, url, request) {
   if (request && typeof request === 'object') state.blockedRequests.add(request);
   state.blockedRequestKeys.add(requestKey(method, url));
+  if (state.blocked.length >= BLOCKED_LIMIT) { state.blockedDropped++; return; }
   const active = state.active || { i: null, action: 'navigation' };
   let safeUrl = String(url);
   try {
@@ -209,6 +259,24 @@ export async function installBlockRouting(context, state, page) {
     else await route.continue();
   };
   await context.route('**/*', state.handler);
+  // Requests context routing never sees (a beacon sent as a page goes away, a shared or service worker's
+  // request, the redirect hop of a popup's first navigation) meet the same rules at the browser level.
+  await installBackstop(context, state);
+  // WebSockets: refused when a rule refuses the socket's URL as method WEBSOCKET (so --read-only refuses
+  // every socket) or its origin is not listed.
+  if (typeof context.routeWebSocket === 'function') {
+    state.socketHandler = (ws) => {
+      const url = ws.url();
+      if (!state.removed && blocks(state, url, WEBSOCKET_METHOD)) {
+        recordBlocked(state, WEBSOCKET_METHOD, url);
+        ws.close({ code: 1008, reason: 'blocked by request policy' }).catch?.(() => {});
+        return;
+      }
+      ws.connectToServer();
+    };
+    await context.routeWebSocket(() => true, state.socketHandler);
+  }
+  if (hasOriginRule(state) && typeof context.addInitScript === 'function') await context.addInitScript(SPECULATION_RULES_OFF);
   // Under an origin allowlist every new page (a popup, a new tab) is watched and guarded as soon as it
   // appears; one that lands on an unlisted origin is closed.
   if (hasOriginRule(state) && typeof context.on === 'function') {
@@ -233,6 +301,70 @@ export async function installRedirectGuard(context, page, state) {
   if (!state.driven) state.driven = page;
   watchPage(state, page);
   await guardPage(context, page, state);
+}
+
+/**
+ * Speculation rules make Chromium prefetch or prerender a URL from its browser process, where neither
+ * context routing nor the Fetch domain sees the request. Under an origin allowlist this script runs in
+ * every document before the page's own scripts: it turns every `<script type="speculationrules">` into an
+ * inert script before Chromium reads it (a parser-inserted one at the microtask checkpoint the parser
+ * runs before preparing a script; a script-inserted one in the DOM insertion methods). Rules delivered by
+ * the Speculation-Rules response header are refused by the backstop (their JSON is never delivered).
+ */
+export const SPECULATION_RULES_OFF = `(() => {
+  const off = (n) => {
+    if (n && n.nodeType === 1 && n.localName === 'script' && String(n.getAttribute('type') || '').trim().toLowerCase() === 'speculationrules') n.setAttribute('type', 'text/plain');
+  };
+  const sweep = (n) => { off(n); if (n && typeof n.querySelectorAll === 'function') for (const s of n.querySelectorAll('script')) off(s); };
+  new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) sweep(n); })
+    .observe(document, { childList: true, subtree: true });
+  const wrap = (proto, names) => {
+    for (const name of names) {
+      const original = proto[name];
+      if (typeof original !== 'function') continue;
+      Object.defineProperty(proto, name, { configurable: true, writable: true, value: function (...args) { for (const a of args) sweep(a); return original.apply(this, args); } });
+    }
+  };
+  wrap(Node.prototype, ['appendChild', 'insertBefore', 'replaceChild']);
+  wrap(Element.prototype, ['append', 'prepend', 'before', 'after', 'replaceWith', 'insertAdjacentElement']);
+  wrap(Document.prototype, ['append', 'prepend']);
+  wrap(DocumentFragment.prototype, ['append', 'prepend']);
+})();`;
+
+/**
+ * The browser-level backstop: one CDP session on the browser with the Fetch domain on for every URL.
+ * Every request of every target (pages, popups, dedicated, shared and service workers, and requests a
+ * page sends while it is being torn down) pauses here, initial requests and redirect hops alike, and
+ * meets the same rules. Requests of other browser contexts in the same browser are checked too, so it
+ * is meant for a browser the run owns.
+ */
+async function installBackstop(context, state) {
+  const browser = typeof context.browser === 'function' ? context.browser() : null;
+  if (!browser || typeof browser.newBrowserCDPSession !== 'function') return;
+  let session;
+  try { session = await browser.newBrowserCDPSession(); }
+  catch { return; }
+  state.backstop = session;
+  const origins = hasOriginRule(state);
+  session.on('Fetch.requestPaused', async (event) => {
+    const { requestId, request } = event;
+    if (event.responseStatusCode !== undefined || event.responseErrorReason !== undefined) {
+      // Response stage (origin allowlist only): a speculation rule set is never delivered.
+      const type = (event.responseHeaders || []).find((h) => String(h.name).toLowerCase() === 'content-type')?.value || '';
+      const refuse = !state.removed && /application\/speculationrules\+json/i.test(type);
+      try { await session.send(refuse ? 'Fetch.failRequest' : 'Fetch.continueResponse', refuse ? { requestId, errorReason: 'BlockedByClient' } : { requestId }); } catch { /* closing */ }
+      return;
+    }
+    if (!state.removed && blocks(state, request.url, request.method)) {
+      recordBlocked(state, request.method, request.url);
+      try { await session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }); } catch { /* closing */ }
+      return;
+    }
+    try { await session.send('Fetch.continueRequest', { requestId }); } catch { /* closing */ }
+  });
+  const patterns = [{ urlPattern: '*', requestStage: 'Request' }];
+  if (origins) patterns.push({ urlPattern: '*', resourceType: 'Other', requestStage: 'Response' });
+  await session.send('Fetch.enable', { patterns });
 }
 
 function guardPage(context, page, state) {
@@ -271,6 +403,7 @@ function guardPage(context, page, state) {
       catch { /* page may be closing */ }
     });
     await session.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+    if (hasOriginRule(state)) { try { await session.send('Page.setPrerenderingAllowed', { isAllowed: false }); } catch { /* not a page target */ } }
   })();
   state.guards.set(page, guard);
   return guard;
@@ -289,4 +422,9 @@ export async function removeBlockRouting(context, state) {
   }
   state.sessions.clear();
   state.guards.clear();
+  if (state.backstop) {
+    try { await state.backstop.send('Fetch.disable'); } catch { /* closing */ }
+    try { await state.backstop.detach(); } catch { /* closing */ }
+    state.backstop = null;
+  }
 }

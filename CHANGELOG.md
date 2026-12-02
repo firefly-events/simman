@@ -9,18 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Method rules for `--block`.** A rule may name methods: `POST /api/orders`
-  aborts only a POST to a matching URL; `!GET,HEAD /api/` aborts every method
-  except those. A pattern with no method prefix matches every method, as before.
+- **Method rules for `--block`.** A rule may name methods, in any case:
+  `POST /api/orders` aborts only a POST to a matching URL; `!GET, HEAD /api/`
+  aborts every method except those. A pattern with no space matches every
+  method, as before; a rule with a space that is not a method rule is an error.
 - **`--read-only`** on `simman run` and `simman synthesize` (or `readOnly: true`
   in the config) aborts every request whose method is not GET, HEAD or OPTIONS.
   Routing is installed even with no `--block` pattern, blocked writes are listed
   in the report's `blocked` array and cannot satisfy a truth, and the replay
   command that `simman synthesize` prints carries the flag.
 - **`--allow-origin <origin>`** (repeatable, or `allowOrigin` in the config)
-  aborts every request to an origin that is not listed, in context routing and
-  in the redirect check, and closes a popup or new tab that opens on another
-  origin.
+  aborts requests to an origin that is not listed, closes a popup or new tab
+  that opens on another origin, and switches speculation rules off. An empty
+  `allowOrigin` and a host with `*` are config errors.
+- **A browser-level backstop** applies the block, read-only and allowlist rules
+  to every request of every page, popup, iframe and worker of the browser SimMan
+  runs, including beacons sent while a page goes away and redirect hops;
+  WebSocket routing applies them to the sockets pages open (a socket counts as
+  method `WEBSOCKET`). Sockets opened by workers are outside. README "Request
+  blocking" lists what is covered.
+- The report lists at most 500 blocked requests and counts the rest in
+  `blockedDropped`.
 
 - **Per-role `temperature` and `thinking`** in the config file. `thinking` takes each
   provider's own form: a token budget or a level for Google, a token budget (0 = off)
@@ -67,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The redirect check of request blocking also applies to the cross-origin redirect
   of a CORS `fetch`, which Chromium reports as a new request with the same network
   id rather than as a redirect hop.
+- When SimMan launches the browser, it closes the browser before the request policy
+  would be removed, so pages no longer run without it while they shut down.
 
 ## [0.2.0] - 2026-07-16
 
