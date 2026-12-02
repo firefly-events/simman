@@ -11,6 +11,7 @@
  */
 import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { KEY_ENVS } from './config.mjs';
 
 const MIN_NODE = [20, 19];
 const MLX_URL = process.env.MLX_URL || 'http://127.0.0.1:8089/v1/models';
@@ -54,15 +55,31 @@ export async function checkPlaywright(loadChromium = async () => (await import('
   };
 }
 
-/** A hosted vision key is present (required unless --local). */
+/** Every hosted key variable, once, in KEY_ENVS order. */
+const KEY_NAMES = [...new Set(Object.values(KEY_ENVS).flat())];
+
+/**
+ * A hosted vision key is present for some provider (required unless --local).
+ * Reports each key variable by name only: a value is never read into the output.
+ */
 export function checkProvider(env = process.env, { local = false } = {}) {
   if (local) {
     return { name: 'vision provider', required: false, status: 'skip', detail: 'local mode — hosted key not required' };
   }
-  const which = env.GEMINI_API_KEY ? 'GEMINI_API_KEY' : env.GOOGLE_API_KEY ? 'GOOGLE_API_KEY' : null;
-  return which
-    ? { name: 'hosted vision key', required: true, status: 'ok', detail: `${which} set` }
-    : { name: 'hosted vision key', required: true, status: 'fail', detail: 'no GEMINI_API_KEY / GOOGLE_API_KEY', fix: 'export GEMINI_API_KEY=… (or run with --local)' };
+  const set = KEY_NAMES.filter((n) => !!env[n]);
+  const unset = KEY_NAMES.filter((n) => !env[n]);
+  if (set.length === 0) {
+    return {
+      name: 'hosted vision key', required: true, status: 'fail',
+      detail: `none of ${KEY_NAMES.join(', ')} is set`,
+      fix: 'export GEMINI_API_KEY=… (or OPENAI_API_KEY / ANTHROPIC_API_KEY with --provider openai / anthropic), or run with --local',
+    };
+  }
+  const providers = ['google', 'openai', 'anthropic'].filter((p) => KEY_ENVS[p].some((n) => !!env[n]));
+  return {
+    name: 'hosted vision key', required: true, status: 'ok',
+    detail: `${set.join(', ')} set (${providers.join(', ')})${unset.length ? `; not set: ${unset.join(', ')}` : ''}`,
+  };
 }
 
 /** Local MLX sidecar reachable — required only in --local mode, else informational. */

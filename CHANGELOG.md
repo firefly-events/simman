@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Per-role `temperature` and `thinking`** in the config file. `thinking` takes each
+  provider's own form: a token budget or a level for Google, a token budget (0 = off)
+  for Anthropic, a level (`reasoning_effort`) for OpenAI. A value of the wrong form is
+  a config error before any call.
+- `simman doctor` checks every hosted key variable (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+  `GOOGLE_GENERATIVE_AI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) and reports
+  which are set, by name only. A key for OpenAI or Anthropic alone now passes.
+
+### Changed
+
+- **Each hosted provider has its own default model.** `--provider anthropic` now asks
+  for `claude-sonnet-4-6` and `--provider openai` for `gpt-4o`; previously every hosted
+  provider was asked for `gemini-2.5-flash`. With no `--provider` the default is still
+  `gemini-2.5-flash`. The engine's Google default is now `gemini-2.5-flash` too (was
+  `gemini-2.0-flash`), so the CLI and the engine share one table.
+- **Temperature is no longer sent unless set.** Every adapter used to send
+  `temperature: 0`; now a request carries a temperature only when the role sets one.
+  Set `temperature: 0` on a role to keep the old behaviour.
+- The default output-token limit of every adapter is 2048 (was 300), so an answer is
+  not cut short.
+- Role settings (`maxTokens`, `thinkingBudget`, `temperature`, `thinking`) now reach
+  the request in `simman run`; before, the engine's role resolver dropped them, so the
+  CLI's Gemini defaults (2048 tokens, thinking budget 0) were never sent.
+- Hosted OpenAI requests use `max_completion_tokens` (local servers keep `max_tokens`).
+- An HTTP error from a provider reads `<provider> HTTP <status> (<reason>)`, with the
+  provider's short error code or type as the reason. The response body is no longer
+  included in the message.
+
+### Security
+
+- A config that gives a hosted provider (`google`, `openai`, `anthropic`) an `endpoint`
+  is rejected: hosted providers always use their fixed https host, with the key in a
+  request header only. Tests assert the host, the empty query string and the header
+  for each adapter.
+
 ## [0.2.0] - 2026-07-16
 
 ### Added

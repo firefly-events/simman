@@ -70,3 +70,45 @@ test('doctor --fix: installs missing chromium and recovers', async () => {
   assert.equal(code, 0);
   assert.match(out.join('\n'), /installed via --fix/);
 });
+
+// ── every key variable, by name only ───────────────────────────────────────────
+
+const KEY_VARS = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY'];
+
+test('checkProvider: a key for any hosted provider is enough, reported by name', () => {
+  for (const name of KEY_VARS) {
+    const r = checkProvider({ [name]: 'x' });
+    assert.equal(r.status, 'ok', name);
+    assert.match(r.detail, new RegExp(`^${name} set`));
+  }
+});
+
+test('checkProvider: the failure names all five key variables', () => {
+  const miss = checkProvider({});
+  for (const name of KEY_VARS) assert.match(miss.detail, new RegExp(`\\b${name}\\b`));
+});
+
+test('doctor: names every key variable and prints no value', async () => {
+  const env = Object.fromEntries(KEY_VARS.map((n, i) => [n, `marker-value-${i}-7f3a9c`]));
+  const { io, out } = cap();
+  const code = await doctor({ local: false }, {
+    ...io, env,
+    deps: { loadChromium: async () => ({ executablePath: () => execPath }) },
+  });
+  assert.equal(code, 0);
+  const text = out.join('\n');
+  for (const name of KEY_VARS) assert.match(text, new RegExp(`\\b${name}\\b`));
+  for (const value of Object.values(env)) assert.equal(text.includes(value), false);
+  assert.equal(text.includes('7f3a9c'), false);
+});
+
+test('doctor: with one key set, still names all five and prints no value', async () => {
+  const { io, out } = cap();
+  await doctor({ local: false }, {
+    ...io, env: { ANTHROPIC_API_KEY: 'marker-only-anthropic' },
+    deps: { loadChromium: async () => ({ executablePath: () => execPath }) },
+  });
+  const text = out.join('\n');
+  for (const name of KEY_VARS) assert.match(text, new RegExp(`\\b${name}\\b`));
+  assert.equal(text.includes('marker-only-anthropic'), false);
+});

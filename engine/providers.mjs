@@ -38,13 +38,28 @@ export const RECOMMENDED_LOCAL_MODELS = {
 
 /**
  * Hosted defaults per provider when a model is not specified. Grounding entries
- * carry a caveat: hosted precise-grounding is not guaranteed.
+ * carry a caveat: hosted precise-grounding is not guaranteed. The CLI
+ * (cli/config.mjs) resolves its per-provider default from this same table.
  */
-const HOSTED_DEFAULT_MODELS = {
+export const HOSTED_DEFAULT_MODELS = Object.freeze({
+  google: 'gemini-2.5-flash',
+  gemini: 'gemini-2.5-flash',
   openai: 'gpt-4o',
   anthropic: 'claude-sonnet-4-6',
-  google: 'gemini-2.0-flash',
-};
+});
+
+/**
+ * Each hosted provider's fixed https endpoint. The key is sent in a request
+ * header only; no flag, config key or environment variable changes these hosts.
+ */
+const HOSTED_URLS = Object.freeze({
+  openai: 'https://api.openai.com/v1/chat/completions',
+  anthropic: 'https://api.anthropic.com/v1/messages',
+  google: (model) => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+});
+
+/** Output-token limit when a caller does not set maxTokens. */
+export const DEFAULT_MAX_TOKENS = 2048;
 
 const envKey = (...names) => {
   for (const n of names) {
@@ -71,6 +86,11 @@ export function resolveProviderConfig(opts = {}, role) {
     apiKey: roleOverride.apiKey ?? opts.apiKey,
     timeoutMs: roleOverride.timeoutMs ?? opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   };
+  // Request settings travel with the role; one that is unset stays absent.
+  for (const k of ['maxTokens', 'thinkingBudget', 'temperature', 'thinking']) {
+    const v = roleOverride[k] ?? opts[k];
+    if (v != null) merged[k] = v;
+  }
   return merged;
 }
 
@@ -78,7 +98,26 @@ function withTimeout(timeoutMs) {
   return { signal: AbortSignal.timeout(timeoutMs ?? DEFAULT_TIMEOUT_MS) };
 }
 
-async function postJson(url, headers, body, timeoutMs, label) {
+/**
+ * A short reason for an HTTP error: the provider's own error code, type or status
+ * (for example `invalid_request_error` or `INVALID_ARGUMENT`). Never the body or
+ * its message, which can echo the request; anything that is not a short token, or
+ * that overlaps the key, is dropped.
+ */
+export function errorReason(bodyText, apiKey) {
+  let j;
+  try { j = JSON.parse(bodyText); } catch { return null; }
+  const e = j && typeof j === 'object' ? (j.error && typeof j.error === 'object' ? j.error : j) : null;
+  if (!e) return null;
+  for (const v of [e.code, e.type, e.status]) {
+    if (typeof v !== 'string' || !/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(v)) continue;
+    if (apiKey && (v.includes(apiKey) || apiKey.includes(v))) continue;
+    return v;
+  }
+  return null;
+}
+
+async function postJson(url, headers, body, timeoutMs, label, apiKey) {
   let r;
   try {
     r = await fetch(url, {
@@ -93,7 +132,12 @@ async function postJson(url, headers, body, timeoutMs, label) {
     }
     throw e;
   }
-  if (!r.ok) throw new Error(`${label} ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  if (!r.ok) {
+    let text = '';
+    try { text = await r.text(); } catch { /* the reason stays unknown */ }
+    const reason = errorReason(text, apiKey);
+    throw new Error(`${label} HTTP ${r.status}${reason ? ` (${reason})` : ''}`);
+  }
   return r.json();
 }
 
@@ -101,23 +145,24 @@ async function postJson(url, headers, body, timeoutMs, label) {
 
 // OpenAI-compatible chat/completions (covers local MLX + OpenAI hosted).
 // b64 null/empty → text-only (synthesis from a DOM/a11y summary, no screenshot).
-async function askOpenAICompat({ endpoint, apiKey, model, b64, text, timeoutMs, maxTokens = 300 }) {
+// Hosted OpenAI takes `max_completion_tokens` (required by its reasoning models)
+// and `reasoning_effort` for thinking; a local server takes `max_tokens`.
+async function askOpenAICompat({ endpoint, apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, temperature, thinking, hosted = false }) {
   const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
   const content = b64
     ? [{ type: 'image_url', image_url: { url: `data:image/png;base64,${b64}` } }, { type: 'text', text }]
     : [{ type: 'text', text }];
-  const body = {
-    model,
-    temperature: 0,
-    max_tokens: maxTokens,
-    messages: [{ role: 'user', content }],
-  };
-  const j = await postJson(endpoint, headers, body, timeoutMs, 'openai-compat');
+  const body = { model, messages: [{ role: 'user', content }] };
+  if (hosted) body.max_completion_tokens = maxTokens;
+  else body.max_tokens = maxTokens;
+  if (temperature != null) body.temperature = temperature;
+  if (hosted && thinking != null) body.reasoning_effort = thinking;
+  const j = await postJson(endpoint, headers, body, timeoutMs, hosted ? 'openai' : 'openai-compat', apiKey);
   return j.choices?.[0]?.message?.content ?? '';
 }
 
-// Anthropic Messages API.
-async function askAnthropic({ apiKey, model, b64, text, timeoutMs, maxTokens = 300 }) {
+// Anthropic Messages API. Thinking: 0 turns it off; a positive number is a token budget.
+async function askAnthropic({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, temperature, thinking }) {
   if (!apiKey) throw new Error('anthropic provider requires ANTHROPIC_API_KEY');
   const headers = { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' };
   const content = b64
@@ -126,31 +171,39 @@ async function askAnthropic({ apiKey, model, b64, text, timeoutMs, maxTokens = 3
   const body = {
     model: model || HOSTED_DEFAULT_MODELS.anthropic,
     max_tokens: maxTokens,
-    temperature: 0,
     messages: [{ role: 'user', content }],
   };
-  const j = await postJson('https://api.anthropic.com/v1/messages', headers, body, timeoutMs, 'anthropic');
+  if (temperature != null) body.temperature = temperature;
+  if (thinking != null) {
+    if (typeof thinking !== 'number') throw new Error('anthropic thinking is a token budget: 0 (off) or a whole number');
+    body.thinking = thinking === 0 ? { type: 'disabled' } : { type: 'enabled', budget_tokens: thinking };
+  }
+  const j = await postJson(HOSTED_URLS.anthropic, headers, body, timeoutMs, 'anthropic', apiKey);
   return (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('') ?? '';
 }
 
 // Google Gemini generateContent.
-async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = 300, thinkingBudget }) {
+async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, thinkingBudget, temperature, thinking }) {
   if (!apiKey) throw new Error('google provider requires GOOGLE_API_KEY / GEMINI_API_KEY');
   const m = model || HOSTED_DEFAULT_MODELS.google;
   // Key goes in a header, not the query string — URLs leak into proxy/TLS-inspection logs.
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
+  const url = HOSTED_URLS.google(m);
   const parts = b64
     ? [{ inline_data: { mime_type: 'image/png', data: b64 } }, { text }]
     : [{ text }];
   // Gemini 2.5 thinking models spend output tokens on internal reasoning, which can
   // starve the visible answer. Give the answer headroom and let callers cap (or
   // disable) the thinking budget so the structured plan actually comes back.
-  const generationConfig = { temperature: 0, maxOutputTokens: maxTokens };
-  if (thinkingBudget != null && /2\.5/.test(m)) {
+  // A role's `thinking` (a budget or a level) wins over the legacy `thinkingBudget`.
+  const generationConfig = { maxOutputTokens: maxTokens };
+  if (temperature != null) generationConfig.temperature = temperature;
+  if (thinking != null) {
+    generationConfig.thinkingConfig = typeof thinking === 'number' ? { thinkingBudget: thinking } : { thinkingLevel: thinking };
+  } else if (thinkingBudget != null && /2\.5/.test(m)) {
     generationConfig.thinkingConfig = { thinkingBudget };
   }
   const body = { contents: [{ parts }], generationConfig };
-  const j = await postJson(url, { 'x-goog-api-key': apiKey }, body, timeoutMs, 'google');
+  const j = await postJson(url, { 'x-goog-api-key': apiKey }, body, timeoutMs, 'google', apiKey);
   return (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('') ?? '';
 }
 
@@ -164,7 +217,8 @@ async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = 300,
  */
 export async function askVision(b64, text, cfg = {}) {
   const provider = cfg.provider || 'mlx';
-  const maxTokens = cfg.maxTokens;
+  // Request settings: each is sent only when set (maxTokens falls back to DEFAULT_MAX_TOKENS).
+  const settings = { maxTokens: cfg.maxTokens ?? undefined, temperature: cfg.temperature, thinking: cfg.thinking };
   switch (provider) {
     case 'mlx':
     case 'local':
@@ -173,25 +227,25 @@ export async function askVision(b64, text, cfg = {}) {
         endpoint: cfg.endpoint || DEFAULT_LOCAL_ENDPOINT,
         apiKey: cfg.apiKey,
         model: cfg.model || DEFAULT_LOCAL_MODEL,
-        b64, text, timeoutMs: cfg.timeoutMs, maxTokens,
+        b64, text, timeoutMs: cfg.timeoutMs, ...settings, thinking: undefined,
       });
     case 'openai':
       return askOpenAICompat({
-        endpoint: 'https://api.openai.com/v1/chat/completions',
+        endpoint: HOSTED_URLS.openai,
         apiKey: cfg.apiKey || envKey('OPENAI_API_KEY'),
         model: cfg.model || HOSTED_DEFAULT_MODELS.openai,
-        b64, text, timeoutMs: cfg.timeoutMs, maxTokens,
+        b64, text, timeoutMs: cfg.timeoutMs, ...settings, hosted: true,
       });
     case 'anthropic':
       return askAnthropic({
         apiKey: cfg.apiKey || envKey('ANTHROPIC_API_KEY'),
-        model: cfg.model, b64, text, timeoutMs: cfg.timeoutMs, maxTokens,
+        model: cfg.model, b64, text, timeoutMs: cfg.timeoutMs, ...settings,
       });
     case 'google':
     case 'gemini':
       return askGoogle({
         apiKey: cfg.apiKey || envKey('GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'),
-        model: cfg.model, b64, text, timeoutMs: cfg.timeoutMs, maxTokens,
+        model: cfg.model, b64, text, timeoutMs: cfg.timeoutMs, ...settings,
         thinkingBudget: cfg.thinkingBudget,
       });
     default:

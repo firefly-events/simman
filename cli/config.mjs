@@ -7,36 +7,45 @@
  *   2. config file      (simman.config.{yaml,json} | .simmanrc.{yaml,json}, or --config)
  *   3. built-in defaults (hosted-default posture)
  *
- * Per-role config: { provider, model, endpoint?, apiKey?, coords?, thinkingBudget?, maxTokens? }.
- * API keys come from the environment only (never the config file).
+ * Per-role config: { provider, model, endpoint?, apiKey?, coords?, thinkingBudget?, maxTokens?,
+ * temperature?, thinking? }. API keys come from the environment only (never the config file).
+ * Each hosted provider gets its own default model (engine/providers.mjs HOSTED_DEFAULT_MODELS)
+ * and its fixed host: a hosted provider given an `endpoint` is rejected. `temperature` and
+ * `thinking` are read per role and are absent from the role's config when unset.
  *
  * Coordinate convention is PER GROUNDING PROVIDER (Slice 0 finding): local Qwen-VL
  * returns pixel coords, gemini returns normalized 0-1000. `coords` therefore defaults
  * to the grounding provider's convention unless explicitly overridden.
  *
  * Recommended hybrid (best accuracy): grounding/verify local Qwen-VL + synth hosted.
- * Default (zero-config): everything hosted gemini.
+ * Default (zero-config): everything hosted gemini; with --provider, every role uses that
+ * provider's own default model.
  */
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
 import { parseDevice, validateStorageState } from '../engine/browser-context.mjs';
+import { HOSTED_DEFAULT_MODELS } from '../engine/providers.mjs';
 
-const HOSTED_MODEL = 'gemini-2.5-flash';
 const LOCAL_ENDPOINT = 'http://127.0.0.1:8089/v1/chat/completions';
 const LOCAL_MODEL = 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit';
 const ROLES = ['grounding', 'verify', 'synth'];
 
-const KEY_ENVS = {
-  google: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'],
-  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'],
-  openai: ['OPENAI_API_KEY'],
-  anthropic: ['ANTHROPIC_API_KEY'],
-};
+/** Key variables per hosted provider, in lookup order. The doctor reports them by name. */
+export const KEY_ENVS = Object.freeze({
+  google: Object.freeze(['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY']),
+  gemini: Object.freeze(['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY']),
+  openai: Object.freeze(['OPENAI_API_KEY']),
+  anthropic: Object.freeze(['ANTHROPIC_API_KEY']),
+});
+
+/** Thinking levels a role may name (Google `thinkingLevel`, OpenAI `reasoning_effort`). */
+export const THINKING_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high']);
 
 const CONFIG_NAMES = ['simman.config.yaml', 'simman.config.yml', 'simman.config.json', '.simmanrc.yaml', '.simmanrc.json'];
 
 function isLocal(p) { return p === 'mlx' || p === 'local'; }
+function isHosted(p) { return Object.hasOwn(KEY_ENVS, p); }
 function providerCoords(p) { return isLocal(p) ? 'px' : 'norm'; }
 function keyFor(provider, env) { for (const k of (KEY_ENVS[provider] || [])) if (env[k]) return env[k]; return undefined; }
 
@@ -56,6 +65,30 @@ export function loadConfigFile(explicit, cwd = process.cwd()) {
 
 function cfgErr(msg) { const e = new Error(msg); e.code = 'CONFIG_INVALID'; return e; }
 
+/** A role's `temperature`: a number from 0 to 2, or undefined when unset. */
+function readTemperature(value, role) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 2) {
+    throw cfgErr(`${role}.temperature must be a number from 0 to 2`);
+  }
+  return value;
+}
+
+/**
+ * A role's `thinking`, checked against its provider: a token budget (a whole number, 0 = off)
+ * for google and anthropic, or a level (${THINKING_LEVELS.join(' | ')}) for google and openai.
+ * Undefined when unset. Local providers take no thinking setting.
+ */
+function readThinking(value, role, provider) {
+  if (value === undefined || value === null) return undefined;
+  const budget = Number.isInteger(value) && value >= 0;
+  const level = typeof value === 'string' && THINKING_LEVELS.includes(value);
+  if (!budget && !level) throw cfgErr(`${role}.thinking must be a token budget (a whole number, 0 = off) or one of ${THINKING_LEVELS.join(' | ')}`);
+  if (provider === 'anthropic' && !budget) throw cfgErr(`${role}.thinking for anthropic is a token budget (a whole number, 0 = off)`);
+  if (provider === 'openai' && !level) throw cfgErr(`${role}.thinking for openai is one of ${THINKING_LEVELS.join(' | ')}`);
+  return value;
+}
+
 /**
  * Resolve provider config for all roles.
  * @param {{flags?:object, env?:object, cwd?:string}} [o]
@@ -65,6 +98,10 @@ function cfgErr(msg) { const e = new Error(msg); e.code = 'CONFIG_INVALID'; retu
 export function resolveProviders({ flags = {}, env = process.env, cwd = process.cwd() } = {}) {
   const { path: configPath, data } = loadConfigFile(flags.config, cwd);
   const forceLocal = !!flags.local;
+  // A hosted provider's host is fixed: an endpoint beside one is a config error, not a redirect.
+  if (!forceLocal && data.endpoint != null && isHosted(data.provider)) {
+    throw cfgErr(`config: a hosted provider (${data.provider}) takes no endpoint; its host is fixed`);
+  }
 
   const build = (role) => {
     const fileRole = data[role] || {};
@@ -74,10 +111,17 @@ export function resolveProviders({ flags = {}, env = process.env, cwd = process.
       cfg.endpoint = fileRole.endpoint || data.endpoint || LOCAL_ENDPOINT;
       cfg.model = fileRole.model || LOCAL_MODEL;
     } else {
-      cfg.model = fileRole.model || HOSTED_MODEL;
+      if (fileRole.endpoint != null && isHosted(provider)) {
+        throw cfgErr(`${role}: a hosted provider (${provider}) takes no endpoint; its host is fixed`);
+      }
+      cfg.model = fileRole.model || HOSTED_DEFAULT_MODELS[provider] || HOSTED_DEFAULT_MODELS.google;
       cfg.apiKey = keyFor(provider, env);
       if (provider === 'google' || provider === 'gemini') { cfg.thinkingBudget = 0; cfg.maxTokens = 2048; }
+      const thinking = readThinking(fileRole.thinking, role, provider);
+      if (thinking !== undefined) cfg.thinking = thinking;
     }
+    const temperature = readTemperature(fileRole.temperature, role);
+    if (temperature !== undefined) cfg.temperature = temperature;
     return cfg;
   };
 
