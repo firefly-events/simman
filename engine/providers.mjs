@@ -8,7 +8,9 @@
  *   - anthropic — Anthropic hosted (Claude vision), ANTHROPIC_API_KEY
  *   - google    — Google Gemini, GOOGLE_API_KEY / GEMINI_API_KEY
  *
- * Per-role config: grounding and verify can use different providers. Grounding
+ * Every adapter, and askVision, returns { text, usage, model_version } (see "Reply shape" below).
+ *
+ * Per-role config: grounding, verify, synth and judge can use different providers. Grounding
  * (exact pixel coords) is the hard job — local spatial-VL models are purpose-built
  * for it; hosted frontier models are strong at verify/VQA but looser at precise
  * grounding. Defaults reflect that; override per role freely.
@@ -61,6 +63,9 @@ const HOSTED_URLS = Object.freeze({
 /** Output-token limit when a caller does not set maxTokens. */
 export const DEFAULT_MAX_TOKENS = 2048;
 
+/** Every variable a provider key is read from (the adapters' lookups below). */
+const KEY_VARIABLE_NAMES = Object.freeze(['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY']);
+
 const envKey = (...names) => {
   for (const n of names) {
     const v = process.env[n];
@@ -75,7 +80,7 @@ const envKey = (...names) => {
  * local provider.
  *
  * @param {object} opts  engine opts ({ provider, model, endpoint|mlx, apiKey, timeoutMs, grounding?, verify? })
- * @param {'grounding'|'verify'} role
+ * @param {'grounding'|'verify'|'synth'|'judge'} role
  */
 export function resolveProviderConfig(opts = {}, role) {
   const roleOverride = (role && opts[role]) || {};
@@ -115,6 +120,42 @@ function overlapsKey(value, apiKey) {
     if (k.includes(v.slice(i, i + KEY_FRAGMENT))) return true;
   }
   return false;
+}
+
+const asciiLower = (t) => t.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/**
+ * `text` with every piece of a key replaced by `[REDACTED]`, by the rule errorReason uses: compared without
+ * case, each run of KEY_FRAGMENT characters that occurs in a key is replaced. For text that is shown but not
+ * parsed: an error message, a reason a model gave. `keys` is one key or a list; a value shorter than
+ * KEY_FRAGMENT is no provider's key and is ignored (replacing it would garble ordinary text).
+ */
+export function redactKey(text, keys) {
+  let s = String(text ?? '');
+  for (const key of (Array.isArray(keys) ? keys : [keys])) {
+    if (typeof key !== 'string' || key.length < KEY_FRAGMENT) continue;
+    const k = asciiLower(key);
+    const lower = asciiLower(s);
+    const hit = new Uint8Array(s.length);
+    let any = false;
+    for (let i = 0; i + KEY_FRAGMENT <= s.length; i++) {
+      if (k.includes(lower.slice(i, i + KEY_FRAGMENT))) { hit.fill(1, i, i + KEY_FRAGMENT); any = true; }
+    }
+    if (!any) continue;
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      if (!hit[i]) { out += s[i]; continue; }
+      out += '[REDACTED]';
+      while (i + 1 < s.length && hit[i + 1]) i++;
+    }
+    s = out;
+  }
+  return s;
+}
+
+/** The key of a resolved config and every key variable that is set: what a message must not show. */
+export function providerKeys(cfg = {}, env = process.env) {
+  return [...new Set([cfg?.apiKey, ...KEY_VARIABLE_NAMES.map((n) => env[n])].filter((k) => typeof k === 'string' && k.length >= KEY_FRAGMENT))];
 }
 
 /**
@@ -167,6 +208,39 @@ async function postJson(url, headers, body, timeoutMs, label, apiKey) {
   }
 }
 
+// ── Reply shape ───────────────────────────────────────────────────────────────
+//
+// Every adapter returns { text, usage, model_version }: `text` is the reply text; `usage` is
+// { input_tokens, output_tokens } as the provider reported them (output tokens include thinking tokens), or
+// null when the response carried none; `model_version` is the model version the provider reported, or null.
+
+const tokens = (n) => (Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0);
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/** A model name as providers write one (letters, digits and . _ : @ / -, at most 128 characters). */
+const MODEL_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+const versionOf = (v) => (typeof v === 'string' && MODEL_VERSION_RE.test(v) ? v : null);
+
+/** The token usage of a provider response, or null when it reports none. */
+export function usageOf(provider, j) {
+  if (provider === 'google') {
+    const u = isObject(j?.usageMetadata) ? j.usageMetadata : null;
+    return u && { input_tokens: tokens(u.promptTokenCount), output_tokens: tokens(u.candidatesTokenCount) + tokens(u.thoughtsTokenCount) };
+  }
+  const u = isObject(j?.usage) ? j.usage : null;
+  if (!u) return null;
+  if (provider === 'anthropic') {
+    return { input_tokens: tokens(u.input_tokens) + tokens(u.cache_creation_input_tokens) + tokens(u.cache_read_input_tokens), output_tokens: tokens(u.output_tokens) };
+  }
+  return { input_tokens: tokens(u.prompt_tokens), output_tokens: tokens(u.completion_tokens) };
+}
+
+/** The model version a provider response reports when it has a model name's shape, or null. */
+export function modelVersionOf(provider, j) {
+  return versionOf(provider === 'google' ? j?.modelVersion : j?.model);
+}
+
+const reply = (provider, j, text) => ({ text, usage: usageOf(provider, j), model_version: modelVersionOf(provider, j) });
+
 // ── Adapters ──────────────────────────────────────────────────────────────────
 
 // OpenAI-compatible chat/completions (covers local MLX + OpenAI hosted).
@@ -184,7 +258,7 @@ async function askOpenAICompat({ endpoint, apiKey, model, b64, text, timeoutMs, 
   if (temperature != null) body.temperature = temperature;
   if (hosted && thinking != null) body.reasoning_effort = thinking;
   const j = await postJson(endpoint, headers, body, timeoutMs, hosted ? 'openai' : 'openai-compat', apiKey);
-  return j.choices?.[0]?.message?.content ?? '';
+  return reply('openai', j, j.choices?.[0]?.message?.content ?? '');
 }
 
 // Anthropic Messages API. Thinking: 0 turns it off; a positive number is a token budget.
@@ -205,7 +279,7 @@ async function askAnthropic({ apiKey, model, b64, text, timeoutMs, maxTokens = D
     body.thinking = thinking === 0 ? { type: 'disabled' } : { type: 'enabled', budget_tokens: thinking };
   }
   const j = await postJson(HOSTED_URLS.anthropic, headers, body, timeoutMs, 'anthropic', apiKey);
-  return (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('') ?? '';
+  return reply('anthropic', j, (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('') ?? '');
 }
 
 // Google Gemini generateContent.
@@ -230,7 +304,7 @@ async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFA
   }
   const body = { contents: [{ parts }], generationConfig };
   const j = await postJson(url, { 'x-goog-api-key': apiKey }, body, timeoutMs, 'google', apiKey);
-  return (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('') ?? '';
+  return reply('google', j, (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('') ?? '');
 }
 
 /**
@@ -239,9 +313,28 @@ async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFA
  * @param {string} b64  base64 PNG screenshot
  * @param {string} text prompt
  * @param {object} cfg  resolved provider config ({ provider, model, endpoint, apiKey, timeoutMs })
- * @returns {Promise<string>}
+ * @returns {Promise<{text: string, usage: {input_tokens: number, output_tokens: number}|null, model_version: string|null}>}
+ *   The reply text, the token usage the provider reported (null when none) and the model version it reported
+ *   (null when none, when it is not shaped like a model name, or when it holds any piece of a key). An error it
+ *   throws never shows a key: any piece of one is replaced (redactKey).
  */
 export async function askVision(b64, text, cfg = {}) {
+  try {
+    const res = await dispatch(b64, text, cfg);
+    const v = res.model_version;
+    if (v !== null && redactKey(v, providerKeys(cfg)) !== v) res.model_version = null;
+    return res;
+  } catch (e) {
+    const message = String(e?.message ?? e);
+    const clean = redactKey(message, providerKeys(cfg));
+    if (clean === message) throw e;
+    const scrubbed = new Error(clean);
+    if (e?.name) scrubbed.name = e.name;
+    throw scrubbed;
+  }
+}
+
+function dispatch(b64, text, cfg) {
   const provider = cfg.provider || 'mlx';
   // Request settings: each is sent only when set (maxTokens falls back to DEFAULT_MAX_TOKENS).
   const settings = { maxTokens: cfg.maxTokens ?? undefined, temperature: cfg.temperature, thinking: cfg.thinking };

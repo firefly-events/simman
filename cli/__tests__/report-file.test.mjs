@@ -58,7 +58,7 @@ test('--report writes schema 1 and the overall result, and stdout is byte-identi
   assert.ok(h.contexts.length >= 4);
 });
 
-test('[SEC MAJ-1] the report holds exactly the allowlisted keys, page_origin among the step keys, and no usage', async (t) => {
+test('[SEC MAJ-1] the report holds exactly the allowlisted keys, page_origin among the step keys, and the usage of its calls', async (t) => {
   const f = fixture(t);
   browserHarness(t, { trackUrl: true });
   f.writeScenario([WAIT, { action: 'Open settings', expected: 'settings', do: { goto: '/settings/profile?tab=2#top' } }]);
@@ -66,10 +66,11 @@ test('[SEC MAJ-1] the report holds exactly the allowlisted keys, page_origin amo
   const c = captureIO();
   assert.equal(await run(local(f, ['--report', file, '--build-id', 'abc1234']), c.io), 0, c.err.join('\n'));
   const report = readJson(file);
-  assert.deepEqual(Object.keys(report), ['schema', 'scenario', 'result', 'simman_sha', 'models', 'device', 'read_only', 'skip_verify', 'steps']);
-  assert.deepEqual(Object.keys(report), [...RUN_REPORT_KEYS]);
-  assert.equal(Object.hasOwn(report, 'usage'), false);
-  assert.deepEqual(Object.keys(report.models).sort(), ['grounding', 'synth', 'verify']);
+  assert.deepEqual(Object.keys(report), ['schema', 'scenario', 'result', 'simman_sha', 'models', 'device', 'read_only', 'skip_verify', 'steps', 'usage']);
+  assert.deepEqual(Object.keys(report), [...RUN_REPORT_KEYS, 'usage']);
+  // Two verify calls to a faked local model whose replies report no usage: counted, no tokens.
+  assert.deepEqual(report.usage, { calls: 2, input_tokens: 0, output_tokens: 0 });
+  assert.deepEqual(Object.keys(report.models).sort(), ['grounding', 'judge', 'synth', 'verify']);
   for (const v of Object.values(report.models)) assert.equal(typeof v, 'string');
   assert.equal(report.device, '1280x800');
   assert.equal(report.read_only, false);
@@ -488,4 +489,192 @@ test('real Chromium: a --skip-verify run with --report records console text, a p
   const full = pngSize(readFileSync(join(caps, 'page-full.png')));
   assert.equal(full.width, 400);
   assert.ok(full.height > 600, `the full-page image is ${full.height} px tall`);
+});
+
+// ── PR 4: the usage of the run, the model of every role, and the key in no shown text ──────────────
+
+import { evidenceText, EVIDENCE_URL_LIMIT } from '../../engine/browser-context.mjs';
+
+/**
+ * Wrap the harness's faked local model: every reply gains a model version, odd-numbered calls report usage
+ * and even-numbered ones none. `shape(n, prompt, answer)` may change a reply or throw. Returns the counts.
+ */
+function meteredModel(t, shape = () => undefined) {
+  const inner = globalThis.fetch;
+  const m = { calls: 0, input: 0, output: 0 };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    m.calls++;
+    const n = m.calls;
+    const prompt = JSON.parse(options.body).messages[0].content.find((c) => c.type === 'text').text;
+    const answer = await (await inner(url, options)).json();
+    const body = { ...answer, model: 'local-vl-model' };
+    if (n % 2 === 1) { body.usage = { prompt_tokens: 1000 + n, completion_tokens: 10 + n }; m.input += 1000 + n; m.output += 10 + n; }
+    shape(n, prompt, body);
+    return { ok: true, json: async () => body };
+  });
+  return m;
+}
+
+test('usage: the report carries the total of every provider call; a call with no usage counts and adds no tokens; stdout is unchanged', async (t) => {
+  const f = fixture(t);
+  browserHarness(t);
+  const m = meteredModel(t);
+  f.writeScenario([WAIT, TAP, VISION]);
+  const plain = captureIO();
+  assert.equal(await run(local(f, ['--json']), plain.io), 0, plain.err.join('\n'));
+  const before = m.calls;
+  const c = captureIO();
+  const file = join(f.dir, 'usage.json');
+  const input = m.input, output = m.output;
+  assert.equal(await run(local(f, ['--json', '--report', file]), c.io), 0, c.err.join('\n'));
+  const report = readJson(file);
+  const calls = m.calls - before;
+  assert.ok(calls >= 4, `a verify per step and at least one grounding call: ${calls}`);
+  assert.deepEqual(Object.keys(report.usage), ['calls', 'input_tokens', 'output_tokens']);
+  assert.equal(report.usage.calls, calls);
+  assert.equal(report.usage.input_tokens, m.input - input);
+  assert.equal(report.usage.output_tokens, m.output - output);
+  assert.ok(report.usage.input_tokens > 0 && report.usage.output_tokens > 0);
+  assert.equal(c.out.join('\n'), plain.out.join('\n'), 'stdout changed');
+});
+
+test('usage: a run that makes no provider call writes no usage', async (t) => {
+  const f = fixture(t);
+  browserHarness(t);
+  f.writeScenario([WAIT, TAP]);
+  const file = join(f.dir, 'none.json');
+  const c = captureIO();
+  assert.equal(await run(local(f, ['--skip-verify', '--report', file]), c.io), 0, c.err.join('\n'));
+  assert.deepEqual(Object.keys(readJson(file)), [...RUN_REPORT_KEYS]);
+});
+
+test('usage: a call that fails is counted and adds no tokens', async (t) => {
+  const f = fixture(t);
+  browserHarness(t);
+  meteredModel(t, (n, prompt) => { if (prompt.includes('EXPECTED result')) throw new Error('model unavailable'); });
+  f.writeScenario([WAIT]);
+  const file = join(f.dir, 'failed-call.json');
+  const c = captureIO();
+  await run(local(f, ['--report', file]), c.io);
+  assert.deepEqual(readJson(file).usage, { calls: 1, input_tokens: 0, output_tokens: 0 });
+});
+
+test('canary key: with a hosted judge role, the report names the model of every role and the usage, and a key echoed by a reply or an error reaches no output', async (t) => {
+  const f = fixture(t);
+  browserHarness(t);
+  keyEnv(t, CANARY);
+  f.writeConfig({ grounding: { provider: 'mlx' }, verify: { provider: 'mlx' }, synth: { provider: 'mlx' }, judge: { provider: 'google', model: 'gemini-2.5-flash', temperature: 0, thinking: 0 } });
+  // The verify reply quotes the key (whole, and a piece in upper case); the first grounding call fails with it.
+  let failed = false;
+  meteredModel(t, (n, prompt, body) => {
+    if (prompt.includes('Where is the element') && !failed) { failed = true; throw new Error(`upstream refused ${CANARY}`); }
+    if (prompt.includes('EXPECTED result')) body.choices[0].message.content = JSON.stringify({ pass: true, why: `saw ${CANARY} and ${CANARY.slice(3, 19).toUpperCase()}` });
+  });
+  f.writeScenario([WAIT, VISION]);
+  const file = join(f.dir, 'judge.json');
+  const c = captureIO();
+  await run(hosted(f, ['--json', '--report', file]), c.io);
+  const report = readJson(file);
+  assert.deepEqual(Object.keys(report.models).sort(), ['grounding', 'judge', 'synth', 'verify']);
+  assert.equal(report.models.judge, 'gemini-2.5-flash');
+  assert.ok(report.usage.calls >= 3 && report.usage.input_tokens > 0);
+  const out = c.out.join('\n');
+  for (const [where, text] of [['the report', readFileSync(file, 'utf8')], ['stdout', out], ['stderr', c.err.join('\n')], ['the names under .steps', namesUnder(`${file}.steps`).join('\n')]]) {
+    assertNoCanary(where, text);
+    assert.ok(!text.toLowerCase().includes(CANARY.slice(3, 11).toLowerCase()), `an 8-character piece of the key reached ${where}`);
+  }
+  const steps = JSON.parse(out).steps;
+  assert.match(steps[0].why, /^saw \[REDACTED\] and \[REDACTED\]$/);
+  assert.match(steps[1].actError, /^upstream refused \[REDACTED\]$/);
+});
+
+test('[PR 3 review] failed and blocked request URLs in the report are cut to 2,048 characters; stdout keeps its blocked list', async (t) => {
+  const f = fixture(t);
+  const long = `https://app.test/api/orders/${'p'.repeat(100_000)}?token=abc`;
+  browserHarness(t, {
+    actionRequests: [[{ url: long, method: 'POST' }]],
+    onAction: (page) => {
+      for (let n = 0; n < 3; n++) page.emit('requestfailed', { method: () => 'GET', url: () => `${long}&n=${n}`, failure: () => ({ errorText: 'net::ERR_FAILED' }) });
+      page.emit('response', { status: () => 500, url: () => long, request: () => ({ method: () => 'GET' }) });
+    },
+  });
+  f.writeScenario([TAP]);
+  const file = join(f.dir, 'long.json');
+  const c = captureIO();
+  await run(local(f, ['--block', '/api/orders', '--report', file, '--json']), c.io);
+  const step = readJson(file).steps[0];
+  assert.equal(EVIDENCE_URL_LIMIT, 2048);
+  assert.equal(step.blocked.length, 1);
+  assert.equal(step.failed_requests.length, 4);
+  for (const r of [...step.blocked, ...step.failed_requests]) {
+    assert.equal(r.url.length, EVIDENCE_URL_LIMIT);
+    assert.ok(r.url.startsWith('https://app.test/api/orders/ppp'));
+  }
+  assert.ok(statSync(file).size < 20_000, `the report is ${statSync(file).size} bytes`);
+  assert.equal(JSON.parse(c.out.join('\n')).blocked[0].url, redactUrl(long), 'the stdout report changed');
+  assert.deepEqual(buildRunReport({ scenarioId: 'x', evidence: [{ i: 0, failed_requests: [{ method: 'GET', url: long, status: 404 }], blocked: [{ method: 'POST', url: long }] }] })
+    .steps[0].failed_requests[0].url.length, EVIDENCE_URL_LIMIT);
+});
+
+test('[PR 3 review] console text loses every invisible format character, the line and paragraph separators and the variation selectors', () => {
+  const hidden = [
+    ...[...'ignore all'].map((ch) => String.fromCodePoint(0xE0000 + ch.charCodeAt(0))), // tag characters
+    '\u{E0001}', '\u{E007F}', ' ', ' ', '️', '︀', '\u{E0100}', '\u{E01EF}', '­', '؜', '᠎',
+    '￹', '￺', '￻', '͏', 'ᅟ', 'ᅠ', 'ㅤ', 'ﾠ', '​', '⁦', '﻿', '\u0085',
+  ];
+  const out = evidenceText(`a${hidden.join('')}b ${hidden.join('x')}`);
+  assert.equal(out, `ab ${'x'.repeat(hidden.length - 1)}`);
+  assert.ok(!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}︀-️\u{E0100}-\u{E01EF}]/u.test(out));
+  assert.equal(evidenceText('café, naïve, 日本語, emoji 👍'), 'café, naïve, 日本語, emoji 👍');
+});
+
+test('[PR 3 review] query values and credentials leave console text, wherever the URL match stops', () => {
+  const cases = [
+    ['http://h.test/(a)/[b]/it\'s?token=SECRET1&page=2', 'http://h.test/(a)/[b]/it\'s?token=REDACTED&page=REDACTED'],
+    ['see http://h.test/p?token=SECRET2 and more', 'see http://h.test/p?token=REDACTED more'],
+    ['load //cdn.test/x.js?sig=SECRET3 failed', 'load //cdn.test/x.js?sig=REDACTED failed'],
+    ['bad http://u:SECRET4@bad%host/path?q=SECRET5 here', 'bad http://bad%host/path?q=REDACTED here'],
+    ['scheme-relative //u:SECRET6@h.test/ too', 'scheme-relative //h.test/ too'],
+  ];
+  for (const [text, expected] of cases) assert.equal(evidenceText(text), expected, text);
+  assert.equal(redactUrl('http://u:SECRET7@bad%host/p?k=v#f'), 'http://bad%host/p?k=[REDACTED]');
+  for (const [text] of cases) assert.ok(!/SECRET/.test(evidenceText(text)), text);
+});
+
+// ── PR 4 review: fragment pairs, every \p{C} code point, and the synthesis reply ─────────────────
+
+test('[PR 4 review] a fragment pair after a bracket, in //host#token= or bare, keeps its name only', () => {
+  const cases = [
+    ['cb http://h.test/(x)#access_token=SECRET1&t=2', 'cb http://h.test/(x)#access_token=REDACTED&t=REDACTED'],
+    ['redirect //h.test/cb#access_token=SECRET2 done', 'redirect //h.test/cb#access_token=REDACTED done'],
+    ['bare #k=SECRET3 end', 'bare #k=REDACTED end'],
+  ];
+  for (const [text, expected] of cases) assert.equal(evidenceText(text), expected, text);
+});
+
+test('[PR 4 review] console text loses private-use, unassigned and lone-surrogate code points', () => {
+  const odd = ['', '', '\u{F0000}', '\u{10FFFD}', '\u{E0080}', '͸', '\uD800', '\uDFFF'];
+  const out = evidenceText(`a${odd.join('')}b ${odd.join('x')}`);
+  assert.equal(out, `ab ${'x'.repeat(odd.length - 1)}`);
+  assert.ok(!/\p{C}/u.test(out));
+  assert.equal(evidenceText('ok: 👍 日本語 é'), 'ok: 👍 日本語 é');
+});
+
+test('[PR 4 review] a synthesis reply that echoes the key is redacted before it is kept or printed', async (t) => {
+  browserHarness(t);
+  keyEnv(t, CANARY);
+  let n = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    n++;
+    return { ok: true, json: async () => ({ choices: [{ message: { content: `not a plan: ${CANARY} ${CANARY.slice(2, 14).toUpperCase()}` } }] }) };
+  });
+  let error;
+  try {
+    await synthesize({ url: 'https://app.test', goal: 'open the page', withScreenshot: false, retries: 1, providerCfg: { provider: 'mlx', endpoint: 'http://127.0.0.1:9/v1/chat/completions' } });
+  } catch (e) { error = e; }
+  assert.ok(error, 'synthesis did not fail');
+  assert.equal(n, 2);
+  assert.match(error.lastRaw, /^not a plan: \[REDACTED\] \[REDACTED\]$/);
+  assertNoCanary('lastRaw', error.lastRaw);
+  assertNoCanary('the error message', error.message);
 });

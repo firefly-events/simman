@@ -41,6 +41,10 @@ vLLM) works via `provider: 'mlx'` with a custom `endpoint`.
   use them for grounding only after validating on your UI.
 - **Verify** — judge pass/fail from a screenshot. Hosted frontier models excel.
 
+Two more roles use the same layer: **synth** (`simman synthesize` plans a test from a
+page) and **judge** (scores a stored screenshot; no `simman run` calls it, so a run never
+asks for its key).
+
 CLI default: **hosted Gemini** (zero local setup — set `GEMINI_API_KEY`). Pass `--local` to switch to local MLX for grounding.
 
 ## Configuring per role
@@ -59,9 +63,37 @@ await runActualFlow({
 });
 ```
 
-`grounding` / `verify` override the global `provider`/`model`. Omit everything →
+`grounding` / `verify` / `judge` override the global `provider`/`model`. Omit everything →
 the global `provider` default (`mlx` at the API level; CLI uses hosted Gemini when
 `GEMINI_API_KEY` is set). Legacy `mlxEndpoint` / `mlxModel` still work for the local path.
+
+In the config file each role (`grounding`, `verify`, `synth`, `judge`) takes its own
+block; a role with no block resolves like the others. The `judge` role has its own
+provider, model and request settings, under the same rules as every role (a hosted
+provider's host is fixed; an `endpoint` beside one is rejected):
+
+```yaml
+grounding: { provider: mlx }
+verify:    { provider: google }
+judge:     { provider: anthropic, model: claude-sonnet-4-6, temperature: 0, thinking: 0 }
+```
+
+## What a call returns
+
+`askVision(b64, prompt, cfg)` and every adapter resolve to
+`{ text, usage, model_version }`:
+
+| field | value |
+| --- | --- |
+| `text` | the reply text |
+| `usage` | `{ input_tokens, output_tokens }` as the provider reported them, or `null` when the response carried none. Output tokens include thinking tokens. Anthropic's input count includes cache reads and writes. |
+| `model_version` | the model version the provider reported (Google `modelVersion`, Anthropic and OpenAI `model`), or `null`. It can differ from the model requested. Only a model name's shape is kept (letters, digits and `. _ : @ / -`, at most 128 characters, starting with a letter or digit); anything else, or a value holding any 8-character piece of a key, is `null`. |
+
+The engine reads `text` for grounding and verify. With an evidence sink that has a
+`usage(u)` method (`simman run --report` passes one), each provider call reports its
+`usage` there, and the run report carries the total as
+`usage: { calls, input_tokens, output_tokens }`. A call whose reply reported no usage, or
+that failed, is counted and adds no tokens.
 
 ## Request settings per role
 
@@ -104,6 +136,12 @@ so an error message cannot echo your request or your key: a reason that shares a
 of 8 characters with the key, in any letter case, is dropped and the status is given
 alone. A successful reply that is not JSON gives `<provider> HTTP <status> (invalid JSON)`,
 again without the body.
+
+Any other error a call throws (a network error, for example) has every 8-character run
+of a key replaced with `[REDACTED]` before it leaves `askVision`, and so has a reply's
+text where a run shows it (a step's `why`, or its `actError`): a reply or an error that
+echoes the key does not print it. The same holds for the reply `simman synthesize` keeps and
+prints as `last model output` when synthesis fails.
 
 ## Recommended local models
 

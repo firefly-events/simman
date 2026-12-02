@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Every provider call returns its text, token usage and model version.** `askVision` and
+  each adapter resolve to `{ text, usage, model_version }`: `usage` is
+  `{ input_tokens, output_tokens }` as the provider reported them (or `null`), and
+  `model_version` is the model the provider says answered (or `null`). Grounding, verify and
+  plan synthesis read `text`. See `docs/providers.md`.
+- **The run report carries the run's total usage** (`usage: { calls, input_tokens,
+  output_tokens }`) when the run made a provider call. An evidence sink with a `usage(u)`
+  method receives each call's usage.
+- **A `judge` role** joins `grounding`, `verify` and `synth`, with its own provider, model,
+  temperature and thinking. The run report names its model with the others; `simman run`
+  never calls it and does not ask for its key. `runActualFlow` accepts a `judge` block.
+
 - **`simman run --report <file>`** writes a run report (JSON, `schema: 1`) built from a
   fixed list of fields, and each step's viewport-sized screenshot to
   `<file>.steps/NN.png`. Each step also records its page origin, console messages, page
@@ -81,6 +93,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- A provider error or a model reply that echoes a key no longer reaches a step's `why` or
+  `actError`: every 8-character run of a key is replaced with `[REDACTED]`, the rule the
+  HTTP error reason already used.
+- Under `--allow-origin`, speculation rules are also made inert when they are exposed by
+  splitting a script's text node, by changing any child of a script (text or element, through
+  `replaceWith`, `before`, `after`, `insertAdjacentText`, `insertAdjacentHTML`, `outerText` or
+  `outerHTML`), or by putting a script in place of the document element through the doctype;
+  `document.write` / `document.writeln` refuse. No Chromium switch turns speculation rules off,
+  so this stays a page script, and README lists exactly the routes it covers.
+- `model_version` is kept only when it has a model name's shape and holds no piece of a key.
+- Console text in the run report also loses every code point of Unicode category C (format,
+  tag, private-use, unassigned and lone-surrogate code points), line and paragraph separators,
+  variation selectors and fillers, and any query or fragment value or `user:password@` left
+  after the URL pass. Request URLs in the report are cut to 2,048 characters.
+- The reply `simman synthesize` keeps and prints as `last model output` has any piece of a key
+  replaced.
 - The browser SimMan launches (for `simman run` and `simman synthesize`) gets the
   environment without any provider key variable, or any other variable whose name ends
   in `_API_KEY`. `browserEnv()` is exported for callers that launch their own.

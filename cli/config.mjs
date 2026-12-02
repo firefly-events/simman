@@ -1,7 +1,7 @@
 /**
  * cli/config.mjs — provider configuration resolution (Slice 4).
  *
- * Resolves per-role vision providers (grounding / verify / synth) from, in
+ * Resolves per-role vision providers (grounding / verify / synth / judge) from, in
  * precedence order:
  *   1. CLI flags        (--local, --provider, --coords, --config)
  *   2. config file      (simman.config.{yaml,json} | .simmanrc.{yaml,json}, or --config)
@@ -18,6 +18,8 @@
  * to the grounding provider's convention unless explicitly overridden.
  *
  * Recommended hybrid (best accuracy): grounding/verify local Qwen-VL + synth hosted.
+ * The `judge` role is resolved by the same rules, with its own provider, model and settings; `simman run`
+ * never calls it and does not ask for its key.
  * Default (zero-config): everything hosted gemini; with --provider, every role uses that
  * provider's own default model.
  */
@@ -29,7 +31,8 @@ import { HOSTED_DEFAULT_MODELS, DEFAULT_MAX_TOKENS } from '../engine/providers.m
 
 const LOCAL_ENDPOINT = 'http://127.0.0.1:8089/v1/chat/completions';
 const LOCAL_MODEL = 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit';
-const ROLES = ['grounding', 'verify', 'synth'];
+/** Every role: grounding, verify and synth drive a run or a synthesis; judge scores stored screenshots. */
+export const ROLES = Object.freeze(['grounding', 'verify', 'synth', 'judge']);
 
 /** Key variables per hosted provider, in lookup order. The doctor reports them by name. */
 export const KEY_ENVS = Object.freeze({
@@ -114,7 +117,7 @@ function readThinking(value, role, provider, maxTokens) {
  * Resolve provider config for all roles.
  * @param {{flags?:object, env?:object, cwd?:string}} [o]
  *   flags: { local, provider, coords, config }
- * @returns {{grounding, verify, synth, coords, configPath}}
+ * @returns {{grounding, verify, synth, judge, coords, configPath, browser}}
  */
 export function resolveProviders({ flags = {}, env = process.env, cwd = process.cwd() } = {}) {
   const { path: configPath, data } = loadConfigFile(flags.config, cwd);

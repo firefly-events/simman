@@ -97,11 +97,11 @@ The report is built from a fixed list of fields; nothing else is written:
 | `scenario` | The scenario id |
 | `result` | `"pass"` or `"fail"` |
 | `simman_sha` | The value of `--build-id`, or `null` |
-| `models` | The model name per role (`grounding`, `verify`, `synth`) |
+| `models` | The model name per role (`grounding`, `verify`, `synth`, `judge`) |
 | `device` | `WxH[@scale][,touch]` |
 | `read_only`, `skip_verify` | Whether the run had `--read-only` and `--skip-verify` |
 | `steps[]` | One entry per step, below |
-| `usage` | Optional; absent while no provider reports token usage |
+| `usage` | `{ calls, input_tokens, output_tokens }`: the total of every provider call of the run (a call whose reply reported no usage, or that failed, is counted and adds no tokens). Absent when the run made no provider call |
 
 Each step holds `action`, `result` (`"pass"` or `"fail"`), `basis` (`truth`, `native-act` or
 `vision-verify`), `screenshot` (relative to the report's folder, or `null`), `page_origin`
@@ -109,9 +109,13 @@ Each step holds `action`, `result` (`"pass"` or `"fail"`), `basis` (`truth`, `na
 `page_errors[]`, `failed_requests[]` (`{ method, url, error }`, or `{ method, url, status }`
 for an HTTP status of 400 or more), `blocked[]` (`{ method, url }`) and `timing_ms`.
 Console messages and page errors are page-controlled text: each is cut to 500 characters, at
-most 50 are kept per step, control characters are removed, and a URL inside one is redacted.
-Every URL in the report has its credentials and fragment removed and every query value
-replaced, as in the `blocked` list.
+most 50 are kept per step, every control, format, private-use, unassigned or lone-surrogate code
+point (Unicode category C, which includes tag characters), line and paragraph separators and
+variation selectors are removed, and a URL inside one is redacted; then any query or fragment value
+or `user:password@` left in the text (a URL cut short by a bracket or a quote, a scheme-relative
+`//host/?q=` or `//host#access_token=`, a bare `#k=v`) is removed too. Every URL in the report has
+its credentials and fragment removed and every query value replaced, as in the `blocked` list,
+and is cut to 2,048 characters.
 
 `--build-id <id>` is stored as `simman_sha`, as given. SimMan does not look it up.
 
