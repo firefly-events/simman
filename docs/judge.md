@@ -73,11 +73,39 @@ tasks:                          # optional: view id -> one sentence
 size: desktop                   # optional, kept as given
 device: "1440x900"              # optional, a device string as --device takes it
 point_of_view: "You know the product well and scan for what changed."
-storage_state: null             # optional; the judge does not read it
+storage_state: null             # optional; the judge does not read it (simman run --persona does)
 ```
 
 The persona enters the prompt as a header only: who, knowledge, goal, the task for `--view` (or a line saying
 the persona has no task on this view) and the point of view. The criterion text is the same for every persona.
+
+A persona has no condition: a colour scheme is a capture condition (`--color-scheme`, and `condition` in
+`--context`), not a field of the persona.
+
+`scenarios/example-persona.yaml` is an example written for `scenarios/example.yaml`.
+
+### The persona at run time: `simman run --persona <file>`
+
+`simman run <scenario> --persona <file>` reads the persona file with the same loader and checks as
+`simman judge --persona`, before any browser starts; a file that cannot be read or breaks the schema exits 2
+with an error that names the file and the fault. A run reads two fields of it:
+
+- `device`: the browser's device, as `--device` takes it (`WxH[@scale][,touch]`).
+- `storage_state`: a Playwright storage-state file, as `--storage-state` takes it. A relative path is read from
+  the persona file's folder, wherever the run is started. The file is checked before the browser starts and only
+  its path is ever reported; its cookies and tokens reach no report, capture or error.
+
+A value that is `null` or absent is skipped. Each of the two follows one order, highest first:
+
+1. an explicit flag (`--device`, `--storage-state`);
+2. the persona (`--persona`);
+3. the config file (`device`, `storageState`);
+4. for the device only, the `VIEWPORT_W`/`VIEWPORT_H` environment values;
+5. the 1280x800 default (and no storage state).
+
+Only the value chosen is read. The run report's `device` is the device the run used; it holds nothing else of
+the persona. The other fields (who, knowledge, goal, tasks, size, point of view) are for a judge prompt only.
+A judging `look` step names its own persona file; `--persona` on `run` sets the browser only.
 
 ## The prompt
 

@@ -115,11 +115,11 @@ function readThinking(value, role, provider, maxTokens) {
 
 /**
  * Resolve provider config for all roles.
- * @param {{flags?:object, env?:object, cwd?:string}} [o]
- *   flags: { local, provider, coords, config }
+ * @param {{flags?:object, env?:object, cwd?:string, persona?:object|null}} [o]
+ *   flags: { local, provider, coords, config }; persona: loadRunPersona's result (engine/persona.mjs), or null
  * @returns {{grounding, verify, synth, judge, coords, configPath, browser}}
  */
-export function resolveProviders({ flags = {}, env = process.env, cwd = process.cwd() } = {}) {
+export function resolveProviders({ flags = {}, env = process.env, cwd = process.cwd(), persona = null } = {}) {
   const { path: configPath, data } = loadConfigFile(flags.config, cwd);
   const forceLocal = !!flags.local;
   // A hosted provider's host is fixed: an endpoint beside one is a config error, not a redirect.
@@ -163,13 +163,24 @@ export function resolveProviders({ flags = {}, env = process.env, cwd = process.
   }
   out.coords = flags.coords || data.coords || providerCoords(out.grounding.provider);
   out.configPath = configPath;
-  out.browser = resolveBrowserOptions({ flags, data, env, cwd });
+  out.browser = resolveBrowserOptions({ flags, data, env, cwd, persona });
   return out;
 }
 
-/** Resolve browser emulation/auth/routing options after provider config is loaded. */
-export function resolveBrowserOptions({ flags = {}, data = {}, env = process.env } = {}) {
-  const deviceValue = flags.device !== undefined ? flags.device : data.device;
+/**
+ * Resolve browser emulation/auth/routing options after provider config is loaded.
+ * The device and the storage state follow one order: an explicit flag (--device, --storage-state), then the
+ * persona (--persona: its `device`, its `storage_state`), then the config file (`device`, `storageState`), then,
+ * for the device only, VIEWPORT_W/VIEWPORT_H, then the 1280x800 default. A persona value that is null or absent
+ * is skipped. Only the value selected is checked.
+ * @param {{flags?:object, data?:object, env?:object, persona?:{device:string|null, storageState:string|null}|null}} [o]
+ */
+export function resolveBrowserOptions({ flags = {}, data = {}, env = process.env, persona = null } = {}) {
+  const personaDevice = persona?.device ?? undefined;
+  const personaState = persona?.storageState ?? undefined;
+  const deviceValue = flags.device !== undefined ? flags.device
+    : personaDevice !== undefined ? personaDevice
+      : data.device;
   const device = deviceValue !== undefined
     ? parseDevice(deviceValue)
     : {
@@ -181,9 +192,9 @@ export function resolveBrowserOptions({ flags = {}, data = {}, env = process.env
       isMobile: false,
       hasTouch: false,
     };
-  const selectedState = flags['storage-state'] !== undefined
-    ? flags['storage-state']
-    : data.storageState;
+  const selectedState = flags['storage-state'] !== undefined ? flags['storage-state']
+    : personaState !== undefined ? personaState
+      : data.storageState;
   const selectedBlocks = flags.block !== undefined ? flags.block : data.block;
   const block = selectedBlocks === undefined ? [] : (Array.isArray(selectedBlocks) ? selectedBlocks.map(String) : [String(selectedBlocks)]);
   validateBlockRules(block);
