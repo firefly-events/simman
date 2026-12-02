@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { JUDGE_USAGE, judgeCommand, parseImageArg } from '../judge.mjs';
+import { JUDGE_USAGE, checkOpenedImage, judgeCommand, parseImageArg, readImage } from '../judge.mjs';
 import { run } from '../run.mjs';
 
 // `simman judge` on the command line, on a fake provider (an injected `ask`). Nothing reaches the network.
@@ -274,4 +274,67 @@ test('file safety: the --report file is created before the first call; a missing
   assert.equal(r.code, 2);
   assert.match(r.err, /no applicability row/);
   assert.ok(!existsSync(gone), 'the report file of a failed run was left behind');
+});
+
+test('file safety: under --image-root the opened file must be the file that was checked (device and inode; the descriptor\'s own path)', async () => {
+  const { closeSync, fstatSync, mkdirSync: mk, openSync, realpathSync, statSync: st } = await import('node:fs');
+  const root = realpathSync(mkdtempSync(join(DIR, 'ino-')));
+  mk(join(root, 'in'));
+  writeFileSync(join(root, 'in', 'a.png'), PNG);
+  writeFileSync(join(root, 'in', 'b.png'), PNG2);
+  const outside = put('outside-ino.png', PNG);
+  const idOf = (p) => { const s = st(p, { bigint: true }); return { dev: s.dev, ino: s.ino }; };
+  const check = (opened, checkedPath, at = join(root, 'in', 'a.png')) => {
+    const fd = openSync(opened, 'r');
+    try { return checkOpenedImage(fd, fstatSync(fd, { bigint: true }), idOf(checkedPath), at, root, 'in/a.png'); } finally { closeSync(fd); }
+  };
+  assert.doesNotThrow(() => check(join(root, 'in', 'a.png'), join(root, 'in', 'a.png')));
+  // The descriptor holds another file than the one checked before the open.
+  assert.throws(() => check(join(root, 'in', 'b.png'), join(root, 'in', 'a.png')), /changed while it was being opened/);
+  // The descriptor holds a file outside the root (the swap went out and back): its own path gives it away.
+  assert.throws(() => check(outside, outside), process.platform === 'linux' ? /resolves outside --image-root/ : /changed while it was being opened/);
+  // A path that now resolves to a different file than the one opened.
+  assert.throws(() => check(join(root, 'in', 'a.png'), join(root, 'in', 'a.png'), join(root, 'in', 'b.png')), /changed while it was being opened/);
+});
+
+test('file safety: a folder swapped for a link out of --image-root during reads never yields the outside file', async () => {
+  const { mkdirSync: mk, realpathSync } = await import('node:fs');
+  const { Worker } = await import('node:worker_threads');
+  const root = realpathSync(mkdtempSync(join(DIR, 'swap-root-')));
+  const away = realpathSync(mkdtempSync(join(DIR, 'swap-away-')));
+  mk(join(root, 'real'));
+  writeFileSync(join(root, 'real', 'x.png'), PNG);
+  const secret = Buffer.concat([PNG, Buffer.from('outside-the-root')]);
+  writeFileSync(join(away, 'x.png'), secret);
+  // A worker flips root/d between the real folder and a link to the outside folder as fast as it can.
+  const worker = new Worker(`
+    const { renameSync, symlinkSync, unlinkSync } = require('node:fs');
+    const { workerData: { root, away }, parentPort } = require('node:worker_threads');
+    const d = root + '/d', real = root + '/real', tmp = root + '/d-tmp';
+    let stop = false; parentPort.on('message', () => { stop = true; });
+    const flip = () => {
+      for (let i = 0; i < 500 && !stop; i++) {
+        try { renameSync(real, d); renameSync(d, real); } catch {}
+        try { symlinkSync(away, tmp); renameSync(tmp, d); unlinkSync(d); } catch {}
+      }
+      if (!stop) setImmediate(flip); else process.exit(0);
+    };
+    flip();
+  `, { eval: true, workerData: { root, away } });
+  let outsideReads = 0;
+  let reads = 0;
+  try {
+    const until = Date.now() + 1500;
+    while (Date.now() < until) {
+      try {
+        const got = readImage('d/x.png', root);
+        reads++;
+        if (got.equals(secret)) outsideReads++;
+      } catch { /* refused or missing: fine */ }
+    }
+  } finally {
+    worker.postMessage('stop');
+    await new Promise((r) => worker.once('exit', r));
+  }
+  assert.equal(outsideReads, 0, `${outsideReads} of ${reads} reads returned the file outside the root`);
 });

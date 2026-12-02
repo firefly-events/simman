@@ -111,3 +111,59 @@ test('loadScenario reads the shipped example fixtures', () => {
 test('loadScenario throws SCENARIO_INVALID on a missing file', () => {
   assert.throws(() => loadScenario('/no/such/scenario.yaml'), (e) => e.code === 'SCENARIO_INVALID' && /cannot read/.test(e.message));
 });
+
+// ── the look act (authoring) ──────────────────────────────────────────────────
+
+const lookDoc = (doStep) => `id: look\nsteps:\n  - action: look at the page\n    expected: the page is stored at each stop\n    do: ${JSON.stringify(doStep)}\n`;
+
+test('a look compiles to a native look act with its name and stops', () => {
+  const { overlay } = parseScenario(lookDoc({ look: 'orders', stops: [0, 0.5, 1] }), 'look');
+  assert.deepEqual(overlay.steps[0], { how: 'native', act: 'look', args: { name: 'orders', stops: [0, 0.5, 1] } });
+});
+
+test('a judging look carries its rubric, persona, view, page state and asks', () => {
+  const { overlay } = parseScenario(lookDoc({ look: 'orders', stops: [0], rubric: 'r.yaml', persona: 'p.yaml', view: 'orders', page_state: 'loaded', asks: 3 }), 'look');
+  assert.deepEqual(overlay.steps[0].args, { name: 'orders', stops: [0], rubric: 'r.yaml', persona: 'p.yaml', view: 'orders', page_state: 'loaded', asks: 3 });
+});
+
+test('malformed looks are refused when the scenario is loaded', () => {
+  const cases = [
+    [{ look: 'orders' }, /look needs "stops"/],
+    [{ look: 'orders', stops: [] }, /look needs "stops"/],
+    [{ look: 'orders', stops: 0.5 }, /look needs "stops"/],
+    [{ look: 'orders', stops: [1.5] }, /each look stop must be a number from 0 to 1/],
+    [{ look: 'orders', stops: [-0.1] }, /each look stop must be a number from 0 to 1/],
+    [{ look: 'orders', stops: ['0.5'] }, /each look stop must be a number from 0 to 1/],
+    [{ look: 'orders', stops: [null] }, /each look stop must be a number from 0 to 1/],
+    [{ look: 'orders', stops: Array.from({ length: 21 }, () => 0) }, /at most 20 stops/],
+    [{ look: '../x', stops: [0] }, /look needs a name/],
+    [{ look: 'Orders', stops: [0] }, /look needs a name/],
+    [{ look: 'orders', stops: [0], rubric: 'r.yaml' }, /both rubric and persona, or neither/],
+    [{ look: 'orders', stops: [0], persona: 'p.yaml' }, /both rubric and persona, or neither/],
+    [{ look: 'orders', stops: [0], rubric: 'r.yaml', persona: 'p.yaml' }, /needs view/],
+    [{ look: 'orders', stops: [0], rubric: 'r.yaml', persona: 'p.yaml', view: 'orders' }, /needs page_state/],
+    [{ look: 'orders', stops: [0], rubric: 'r.yaml', persona: 'p.yaml', view: 'Orders View', page_state: 'loaded' }, /needs view/],
+    [{ look: 'orders', stops: [0], rubric: 'r.yaml', persona: 'p.yaml', view: 'orders', page_state: 'loaded', asks: 0 }, /asks must be a whole number/],
+    [{ look: 'orders', stops: [0], view: 'orders' }, /view is only for a judging look/],
+    [{ look: 'orders', stops: [0], asks: 3 }, /asks is only for a judging look/],
+    [{ look: 'orders', stops: [0], capture: 'x' }, /multiple acts/],
+  ];
+  for (const [d, re] of cases) {
+    assert.throws(() => parseScenario(lookDoc(d), 'look'), (e) => e.code === 'SCENARIO_INVALID' && re.test(e.message), JSON.stringify(d));
+  }
+});
+
+test('loadScenario reads a judging look\'s relative rubric and persona from the scenario file\'s folder', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'simman-scenario-look-'));
+  try {
+    const file = join(dir, 'look.yaml');
+    writeFileSync(file, lookDoc({ look: 'orders', stops: [0], rubric: 'rubrics/r.yaml', persona: '/abs/p.yaml', view: 'orders', page_state: 'loaded' }));
+    const { overlay } = loadScenario(file);
+    assert.equal(overlay.steps[0].args.rubric, join(dir, 'rubrics', 'r.yaml'));
+    assert.equal(overlay.steps[0].args.persona, '/abs/p.yaml');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
