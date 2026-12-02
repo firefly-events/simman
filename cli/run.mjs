@@ -4,16 +4,18 @@
  * v1 surface (scenario-file-first):
  *   simman run <file.yaml> [--local] [--provider <p>] [--base-url <url>]
  *                          [--no-headless] [--json] [--captures <dir>]
+ *                          [--report <file>] [--build-id <id>] [--skip-verify]
  *
  * Loads a scenario file (Slice 1), resolves a vision provider, runs it through the
  * engine, prints a report, and exits 0 (pass) / 1 (fail) / 2 (error). `simman plan`
  * and `simman doctor` are added in later slices.
  */
 import { parseArgs } from 'node:util';
-import { resolve as resolvePath } from 'node:path';
+import { chmodSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve as resolvePath } from 'node:path';
 import { loadScenario } from '../engine/scenario.mjs';
 import { runActualFlow } from '../engine/flow-runner.mjs';
-import { renderReport } from './report.mjs';
+import { buildRunReport, renderReport } from './report.mjs';
 import { doctor } from './doctor.mjs';
 import { resolveProviders, missingKeyRoles } from './config.mjs';
 
@@ -43,6 +45,12 @@ Options:
   --no-headless         run with a visible browser
   --json                print the raw JSON report instead of the human summary
   --captures <dir>      (run) where capture steps save <screen-name>.png
+  --report <file>       (run) also write a run report (JSON) to <file> and each
+                        step's viewport screenshot to <file>.steps/NN.png;
+                        neither may exist yet. stdout does not change
+  --build-id <id>       (run) the build id the run report names as simman_sha
+  --skip-verify         (run) native steps make no vision verify call (vision
+                        steps still do); with no vision step no key is needed
   --fix                (doctor) auto-install missing playwright browsers
   --out <dir>           (synthesize) directory for the saved scenario (default: scenarios/)
   --no-run              (synthesize) save the approved plan without executing it
@@ -82,6 +90,9 @@ export async function run(argv, io = {}) {
         headless: { type: 'boolean', default: true },
         json: { type: 'boolean', default: false },
         captures: { type: 'string' },
+        report: { type: 'string' },
+        'build-id': { type: 'string' },
+        'skip-verify': { type: 'boolean', default: false },
         fix: { type: 'boolean', default: false },
         out: { type: 'string' },
         'no-run': { type: 'boolean', default: false },
@@ -123,10 +134,21 @@ export async function run(argv, io = {}) {
     return 2;
   }
 
-  // The run command uses grounding + verify; fail early if a hosted role lacks its key.
-  const missing = missingKeyRoles(providers, ['grounding', 'verify']);
-  if (missing.length) {
-    errLog(`error: missing API key for hosted role(s): ${missing.join(', ')}. Set GEMINI_API_KEY (or GOOGLE_API_KEY), or run with --local.`);
+  // The run command uses grounding + verify; fail early if a hosted role lacks its key. With
+  // --skip-verify and no `vision` step the run makes no model call, so it needs no key.
+  const skipVerify = values['skip-verify'] === true;
+  const hasVision = (loaded.overlay.steps || []).some((s) => s?.how === 'vision');
+  if (!skipVerify || hasVision) {
+    const missing = missingKeyRoles(providers, ['grounding', 'verify']);
+    if (missing.length) {
+      errLog(`error: missing API key for hosted role(s): ${missing.join(', ')}. Set GEMINI_API_KEY (or GOOGLE_API_KEY), or run with --local.`);
+      return 2;
+    }
+  }
+
+  const buildId = values['build-id'];
+  if (buildId !== undefined && !BUILD_ID_RE.test(buildId)) {
+    errLog('error: --build-id takes 1 to 128 letters, digits, ".", "_", "+" or "-"');
     return 2;
   }
 
@@ -135,6 +157,41 @@ export async function run(argv, io = {}) {
     errLog('error: no target URL — set baseUrl in the scenario or pass --base-url');
     return 2;
   }
+
+  // --report: the file and its .steps folder must not exist; the folder is private (0700) and so is
+  // every file written into it or as the report (0600), whatever the caller's umask.
+  let reportFile = null;
+  let stepsDir = null;
+  if (values.report !== undefined) {
+    if (!values.report) { errLog('error: --report needs a file path'); return 2; }
+    reportFile = resolvePath(values.report);
+    stepsDir = `${reportFile}.steps`;
+    for (const p of [reportFile, stepsDir]) {
+      if (exists(p)) { errLog(`error: --report: ${p} already exists`); return 2; }
+    }
+    try {
+      mkdirSync(stepsDir, { mode: 0o700 });
+      chmodSync(stepsDir, 0o700);
+    } catch (e) {
+      errLog(`error: --report: cannot create ${stepsDir} — ${e.code || e.message}`);
+      return 2;
+    }
+  }
+  const evidence = [];
+  const screenshots = {};
+  const sink = {
+    step: async (entry) => {
+      const { screenshot, ...rest } = entry;
+      if (screenshot) {
+        const name = `${String(entry.i).padStart(2, '0')}.png`;
+        try {
+          writePrivate(join(stepsDir, name), screenshot);
+          screenshots[entry.i] = `${basename(stepsDir)}/${name}`;
+        } catch { /* the step keeps no image */ }
+      }
+      evidence.push(rest);
+    },
+  };
 
   let report;
   try {
@@ -149,14 +206,46 @@ export async function run(argv, io = {}) {
       ...providers.browser,
       stepTimeoutMs: 90000,
       ...(values.captures ? { capturesDir: resolvePath(values.captures) } : {}),
+      ...(skipVerify ? { skipVerify: true } : {}),
+      ...(reportFile ? { evidence: sink } : {}),
     });
   } catch (e) {
     errLog(`error: run failed — ${e.message}`);
+    if (reportFile) writeRunReport(null);
     return 2;
   }
 
   if (values.json) log(JSON.stringify(report, null, 2));
   else log(renderReport(report, { source: loaded.source }));
 
+  if (reportFile && !writeRunReport(report)) return 2;
   return report.flowPassed ? 0 : 1;
+
+  function writeRunReport(engineReport) {
+    const built = buildRunReport({
+      scenarioId: loaded.scenario.id, engineReport, evidence, screenshots,
+      providers, browser: providers.browser, readOnly: providers.browser?.readOnly === true, skipVerify,
+      buildId: buildId ?? null,
+    });
+    try {
+      writePrivate(reportFile, `${JSON.stringify(built, null, 2)}\n`);
+      return true;
+    } catch (e) {
+      errLog(`error: --report: cannot write ${reportFile} — ${e.code || e.message}`);
+      return false;
+    }
+  }
+}
+
+/** A build id as --build-id takes it: stored as given, as data only. */
+const BUILD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
+
+function exists(path) {
+  try { lstatSync(path); return true; } catch { return false; }
+}
+
+/** Create `path` (it must not exist) with mode 0600, whatever the umask. */
+function writePrivate(path, data) {
+  writeFileSync(path, data, { mode: 0o600, flag: 'wx' });
+  chmodSync(path, 0o600);
 }
