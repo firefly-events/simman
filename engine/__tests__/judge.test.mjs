@@ -5,14 +5,15 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 
 import {
-  CRITERION_IDS, JudgeError, buildCell, buildCriteriaText, buildPrompt, buildProviderRequest, judgeCommand,
-  judgeImage, loadPersona, loadRubric, lowerMedian, parsePersona, parseReply, parseRubric, readProviderReply,
+  CRITERION_IDS, JudgeError, REDACTED, buildCell, buildCriteriaText, buildPrompt, buildProviderRequest, judgeCommand,
+  judgeImage, loadPersona, loadRubric, lowerMedian, parsePersona, parseReply, parseRubric, readProviderReply, redactSecrets,
 } from '../judge.mjs';
 import { run } from '../../cli/run.mjs';
+import { FINDING, GOOD_REPLY, LEAKY, LEAKY_OUTCOME, REPORTED, envelope, jsonResponse } from './judge-fakes.helpers.mjs';
 
 // Every test here runs on a fake provider: an injected fetch. Nothing reaches the network.
 
@@ -87,28 +88,8 @@ const RUBRIC = file('rubric.yaml', RUBRIC_YAML);
 const PERSONA = file('persona.yaml', PERSONA_YAML);
 const OTHER_PERSONA = file('persona-2.yaml', OTHER_PERSONA_YAML);
 
-const FINDING = { criterion: 'cleanliness', severity: 'major', region: 'top right, sort controls', text: 'Two rows of controls overlap.' };
-const GOOD_REPLY = JSON.stringify({ findings: [FINDING], scores: { clarity: 4, cleanliness: 3 } });
-const REPORTED = 'vision-model-001';
-
 // ── The fake provider ─────────────────────────────────────────────────────────
-
-/** A provider's response body around the model's reply text. */
-function envelope(provider, text) {
-  if (provider === 'google') {
-    return {
-      candidates: [{ content: { parts: [{ text: 'thinking aloud', thought: true }, { text }] } }],
-      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, thoughtsTokenCount: 5 },
-      modelVersion: REPORTED,
-    };
-  }
-  if (provider === 'anthropic') {
-    return { model: REPORTED, content: [{ type: 'thinking', thinking: 'hm' }, { type: 'text', text }], usage: { input_tokens: 100, output_tokens: 25 } };
-  }
-  return { model: REPORTED, choices: [{ message: { role: 'assistant', content: text } }], usage: { prompt_tokens: 100, completion_tokens: 25 } };
-}
-
-const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+// FINDING, GOOD_REPLY, REPORTED, envelope() and jsonResponse() are in judge-fakes.helpers.mjs.
 
 /**
  * A fake fetch. `replies` is the model's reply text per ask (the last one repeats); a function
@@ -491,21 +472,10 @@ test('judge: a provider reply with missing parts reads as empty, never as a gues
 
 const CANARY = 'CANARY-7f3a9c41-must-not-be-printed';
 
-/** The four fake providers of the canary test. Each one is handed the key and tries to hand it back. */
-const LEAKY = {
-  'answers normally': (provider) => () => jsonResponse(envelope(provider, GOOD_REPLY)),
-  'answers 401 with a body that echoes the request headers': () => (url, init) =>
-    jsonResponse({ error: { message: 'invalid key', request: { url, headers: init.headers } } }, 401),
-  'fails with a network error whose message holds the URL': () => (url, init) => {
-    const e = new TypeError(`fetch failed: POST ${url}?key=${Object.values(init.headers).join('&')}`);
-    e.cause = new Error(`connect ECONNREFUSED ${url} ${JSON.stringify(init.headers)}`);
-    throw e;
-  },
-  'returns non-JSON for every ask': (provider) => (url, init) =>
-    jsonResponse(envelope(provider, `I cannot do that. You sent ${JSON.stringify(init.headers)}.`)),
-  'returns a body that is not JSON at all': () => (url, init) =>
-    new Response(`<html>${JSON.stringify(init.headers)}</html>`, { status: 200 }),
-};
+// The fake providers of the canary test (LEAKY, six of them) and how each one ends
+// (LEAKY_OUTCOME) are in judge-fakes.helpers.mjs. Each one is handed the key and tries to hand it back.
+const CHILD_FETCH = pathToFileURL(join(HERE, 'judge-child-fetch.helpers.mjs')).href;
+const KEY_VAR_OF = { google: 'GEMINI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY' };
 
 test('judge canary: the key reaches no output', async (t) => {
   const seen = [];        // everything written or thrown, from every run below
@@ -543,9 +513,15 @@ test('judge canary: the key reaches no output', async (t) => {
         code = await run(['judge', IMAGE, '--rubric', RUBRIC, '--persona', PERSONA, '--provider', provider, '--asks', '2'], c.io);
       } catch (e) { noteThrown(e); }
       seen.push(...c.out, ...c.err);
-      const gotReply = name === 'answers normally' || name === 'returns non-JSON for every ask';
-      assert.equal(code, gotReply ? 0 : 1, `${provider}, ${name}: ${c.err.join('\n').replaceAll(CANARY, '<the key>')}`);
-      if (!gotReply) assert.match(c.err.join('\n'), /^ask 0: \w+ (request failed: (HTTP 401|network error)|reply was not JSON)$/m);
+      const outcome = LEAKY_OUTCOME[name];
+      assert.equal(code, outcome.code, `${provider}, ${name}: ${c.err.join('\n').replaceAll(CANARY, '<the key>')}`);
+      if (outcome.stderr) assert.match(c.err.join('\n'), outcome.stderr);
+      if (name === 'answers 200 with a reply that echoes the request headers') {
+        // The echo was printed, with the key replaced: the finding's text and the model name.
+        const report = JSON.parse(c.out.join('\n'));
+        assert.equal(report.model.reported, REDACTED);
+        assert.ok(report.findings.length === 2 && report.findings.every((f) => f.text.includes(REDACTED) && f.region === `the header ${REDACTED}`));
+      }
 
       // 2. The same without an io object, so it prints through the console.
       try { await run(['judge', IMAGE, '--rubric', RUBRIC, '--persona', PERSONA, '--provider', provider, '--asks', '1']); } catch (e) { noteThrown(e); }
@@ -579,35 +555,46 @@ test('judge canary: the key reaches no output', async (t) => {
     }
   }
 
-  // 5. The real command in a child process: its actual stdout and stderr. A preloaded module
-  //    replaces fetch there; it answers only when the request carries the canary in its header.
-  const preload = `data:text/javascript,${encodeURIComponent(`
-    const mode = process.env.FAKE_PROVIDER_MODE;
-    globalThis.fetch = async (url, init) => {
-      const headers = JSON.stringify(init.headers);
-      if (init.headers['x-goog-api-key'] !== process.env.GEMINI_API_KEY) throw new Error('the key was not sent');
-      if (mode === 'network') throw new TypeError('fetch failed: ' + url + ' ' + headers);
-      if (mode === '401') return new Response(JSON.stringify({ error: { message: 'invalid key', headers: init.headers } }), { status: 401 });
-      const text = mode === 'non-json' ? 'No. You sent ' + headers : ${JSON.stringify(GOOD_REPLY)};
-      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }], modelVersion: 'child-${REPORTED}' }), { status: 200 });
-    };
-  `)}`;
-  for (const mode of ['normal', '401', 'network', 'non-json']) {
-    const child = spawnSync(process.execPath, ['--import', preload, BIN, 'judge', IMAGE, '--rubric', RUBRIC, '--persona', PERSONA, '--asks', '2'], {
-      cwd: DIR,
-      encoding: 'utf8',
-      env: { PATH: process.env.PATH, FAKE_PROVIDER_MODE: mode, ...Object.fromEntries(KEY_VARS.map((k) => [k, CANARY])) },
-    });
-    seen.push(child.stdout, child.stderr);
-    const failed = mode === '401' || mode === 'network';
-    assert.equal(child.status, failed ? 1 : 0, `child (${mode}): ${child.stderr}`);
-    const report = JSON.parse(child.stdout);
-    // The fake in the child really ran, and really got the key: only then does it report a model.
-    assert.equal(report.model.reported, failed ? null : `child-${REPORTED}`);
-    assert.equal(report.usage.calls, 2);
-    assert.equal(report.cells[0].status, mode === 'normal' ? 'scored' : 'unscored');
-    if (failed) assert.match(child.stderr, mode === '401' ? /^ask 0: google request failed: HTTP 401$/m : /^ask 0: google request failed: network error$/m);
+  // 5. The real command in a child process, for every provider and every fake: its actual stdout
+  //    and stderr, so a write that goes around the console (fs.writeSync(2, key), say) is caught.
+  //    The preloaded module replaces fetch there; it answers only when the request carries the
+  //    canary in its provider's header, and counts each such request in a file.
+  const sentLog = join(DIR, 'child-sent.log');
+  let childRuns = 0;
+  for (const provider of PROVIDERS) {
+    for (const mode of Object.keys(LEAKY)) {
+      writeFileSync(sentLog, '');
+      const child = spawnSync(process.execPath, ['--import', CHILD_FETCH, BIN, 'judge', IMAGE, '--rubric', RUBRIC, '--persona', PERSONA, '--provider', provider, '--asks', '2'], {
+        cwd: DIR,
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          FAKE_PROVIDER: provider,
+          FAKE_PROVIDER_MODE: mode,
+          FAKE_SENT_LOG: sentLog,
+          FAKE_EXPECTED_KEY_VAR: KEY_VAR_OF[provider],
+          ...Object.fromEntries(KEY_VARS.map((k) => [k, CANARY])),
+        },
+      });
+      childRuns++;
+      seen.push(child.stdout, child.stderr);
+      const what = `child (${provider}, ${mode}): ${String(child.stderr).replaceAll(CANARY, '<the key>')}`;
+      const outcome = LEAKY_OUTCOME[mode];
+      assert.equal(child.status, outcome.code, what);
+      // The fake in the child really ran, and really got the key, for both asks.
+      assert.equal(readFileSync(sentLog, 'utf8'), `${provider} ${HOSTS[provider]}\n`.repeat(2), what);
+      const report = JSON.parse(child.stdout);
+      assert.equal(report.usage.calls, 2);
+      assert.equal(report.cells[0].status, outcome.scored ? 'scored' : 'unscored', what);
+      if (outcome.stderr) assert.match(child.stderr, outcome.stderr, what);
+      if (mode === 'answers normally') assert.equal(report.model.reported, REPORTED);
+      if (mode === 'answers 200 with a reply that echoes the request headers') {
+        assert.equal(report.model.reported, REDACTED, what);
+        assert.ok(report.findings.length > 0 && report.findings.every((f) => f.text.includes(REDACTED)), what);
+      }
+    }
   }
+  assert.equal(childRuns, PROVIDERS.length * Object.keys(LEAKY).length);
 
   // 6. An error the judge did not raise itself is reported without its message.
   const loud = capture();
@@ -620,12 +607,65 @@ test('judge canary: the key reaches no output', async (t) => {
   assert.deepEqual(loud.err, ['error: judge failed']);
   seen.push(...loud.err);
 
-  // The key was really in play: 3 providers x 5 fakes x (2 + 1 + 2) calls.
-  assert.equal(keyWasSent, 75);
+  // The key was really in play: 3 providers x 6 fakes x (2 + 1 + 2) calls, in this process.
+  assert.equal(keyWasSent, 90);
   assert.ok(seen.length > 100, 'output was collected');
   assert.ok(seen.some((s) => s.includes('request failed: HTTP 401')), 'the errors were collected');
   const leaks = seen.filter((s) => typeof s === 'string' && s.includes(CANARY));
   assert.deepEqual(leaks.map((s) => s.replaceAll(CANARY, '<the key>').slice(0, 200)), [], 'the key is in none of stdout, stderr or any error');
+});
+
+test('judge key: redactSecrets replaces every key, plain and JSON-escaped, longest first', () => {
+  assert.equal(redactSecrets('a k3y b k3y', ['k3y']), `a ${REDACTED} b ${REDACTED}`);
+  assert.equal(redactSecrets('"q\\"uote"', ['q"uote']), `"${REDACTED}"`);
+  assert.equal(redactSecrets('long-key-1 and long-key', ['long-key', 'long-key-1']), `${REDACTED} and ${REDACTED}`);
+  assert.equal(redactSecrets('nothing here', ['', undefined, null]), 'nothing here');
+});
+
+for (const provider of PROVIDERS) {
+  test(`judge key: a 200 reply that echoes the request headers is printed with the key replaced (${provider})`, async () => {
+    const echo = LEAKY['answers 200 with a reply that echoes the request headers'](provider);
+    const r = await judge(['--provider', provider, '--asks', '2'], { provider, replies: [echo] });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout.includes(TEST_KEY), false, 'the key is not on stdout');
+    assert.equal(r.stderr.includes(TEST_KEY), false, 'the key is not on stderr');
+    // The report is still one valid JSON object, and the echo is in it with the key replaced.
+    assert.equal(r.report.model.reported, REDACTED);
+    assert.equal(r.report.findings.length, 2);
+    for (const f of r.report.findings) {
+      assert.equal(f.region, `the header ${REDACTED}`);
+      assert.ok(f.text.includes(REDACTED) && !f.text.includes(TEST_KEY), f.text);
+    }
+    assert.equal(r.report.cells[0].status, 'scored');
+    // The engine returns it replaced as well.
+    const report = await judgeImage({
+      image: { path: IMAGE, bytes: PNG }, rubric: rubric(), persona: persona(),
+      config: { provider, apiKey: TEST_KEY }, asks: 1, fetch: fakeProvider(provider, [echo]).fetch,
+    });
+    assert.equal(JSON.stringify(report).includes(TEST_KEY), false);
+    assert.equal(report.model.reported, REDACTED);
+  });
+}
+
+test('judge key: a key typed into a path is replaced in the report and in the error text', async () => {
+  // In the report: the image path is printed as given.
+  const keyed = file(`screen-${TEST_KEY}.png`, PNG);
+  const c = capture();
+  assert.equal(await judgeCommand([keyed, '--rubric', RUBRIC, '--persona', PERSONA, '--asks', '1'], c.io, { env: keyEnv(), fetch: fakeProvider('google').fetch }), 0);
+  assert.equal(c.out.join('\n').includes(TEST_KEY), false);
+  assert.equal(JSON.parse(c.out.join('\n')).images[0].path, join(DIR, `screen-${REDACTED}.png`));
+  // In an error: a missing image, rubric or persona file whose name holds a key, any provider's.
+  for (const [args, why] of [
+    [[join(DIR, `missing-${TEST_KEY}.png`), '--rubric', RUBRIC, '--persona', PERSONA], /^error: cannot read image .*missing-\[redacted\]\.png \(ENOENT\)$/],
+    [[IMAGE, '--rubric', join(DIR, `${TEST_KEY}.yaml`), '--persona', PERSONA], /^error: cannot read rubric file .*\[redacted\]\.yaml/],
+    [[IMAGE, '--rubric', RUBRIC, '--persona', join(DIR, `${TEST_KEY}.yaml`), '--provider', 'openai'], /^error: cannot read persona file .*\[redacted\]\.yaml/],
+  ]) {
+    const e = capture();
+    const code = await judgeCommand(args, e.io, { env: { ANTHROPIC_API_KEY: TEST_KEY, OPENAI_API_KEY: 'other-key-1' }, fetch: fakeProvider('google').fetch });
+    assert.equal(code, 2);
+    assert.match(e.err.join('\n'), why);
+    assert.equal(e.err.join('\n').includes(TEST_KEY), false);
+  }
 });
 
 const HEADER_OF = { google: 'x-goog-api-key', anthropic: 'x-api-key', openai: 'authorization' };

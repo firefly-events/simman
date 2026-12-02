@@ -24,7 +24,11 @@
  * status: never a header, a URL, a response body or the text of the error that caused it.
  *
  * The report is built field by field. Nothing from the config or the environment is copied
- * into it.
+ * into it. A provider can still hand the key back inside a reply it answers with 200 (in a
+ * finding, or as the model name), and a caller can type it into a path. So before anything is
+ * written to stdout or stderr, every occurrence of the key is replaced with REDACTED: in the
+ * report (each string, then the serialized text) and in every error line. The command does this
+ * for every key variable it reads, whichever provider is used.
  */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -96,6 +100,39 @@ Prints one JSON report on stdout. The key is read from the environment (GEMINI_A
 GOOGLE_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY) and is sent only to the provider's own host.
 
 Exit codes: 0 report printed · 1 report printed, but no ask got a reply · 2 error`;
+
+/** What a key is replaced with in the report and in error text. */
+export const REDACTED = '[redacted]';
+
+/**
+ * Replace every occurrence of each secret in `text` with REDACTED, in its plain form and in the
+ * form JSON.stringify gives it inside a string. Empty secrets are ignored.
+ * @param {string} text
+ * @param {Iterable<string>} secrets
+ * @returns {string}
+ */
+export function redactSecrets(text, secrets) {
+  let out = String(text);
+  const forms = new Set();
+  for (const secret of secrets) {
+    if (typeof secret !== 'string' || secret.length === 0) continue;
+    forms.add(secret);
+    forms.add(JSON.stringify(secret).slice(1, -1));
+  }
+  // Longest first, so a secret that contains another is replaced whole.
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) out = out.split(form).join(REDACTED);
+  return out;
+}
+
+/** A copy of `value` with every string in it passed through redactSecrets. */
+function redactValue(value, secrets) {
+  if (typeof value === 'string') return redactSecrets(value, secrets);
+  if (Array.isArray(value)) return value.map((v) => redactValue(v, secrets));
+  if (isPlainObject(value)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [redactSecrets(k, secrets), redactValue(v, secrets)]));
+  }
+  return value;
+}
 
 /** An error whose message is safe to print: fixed text, plus values the caller typed. */
 export class JudgeError extends Error {
@@ -523,7 +560,7 @@ export async function judgeImage({ image, rubric, persona, config, asks = DEFAUL
       if (reply.reported && !reported.includes(reply.reported)) reported.push(reply.reported);
       parsed = parseReply(reply.text, rubric);
     } catch (e) {
-      onAskError(ask, e instanceof JudgeError ? e.message : `${cfg.provider} request failed`);
+      onAskError(ask, redactSecrets(e instanceof JudgeError ? e.message : `${cfg.provider} request failed`, [cfg.apiKey]));
     }
     for (const id of ids) scoresByCriterion[id].push(parsed.scores[id]);
     for (const f of parsed.findings) {
@@ -531,7 +568,8 @@ export async function judgeImage({ image, rubric, persona, config, asks = DEFAUL
     }
   }
 
-  return {
+  // A reply can echo the key back (a finding's text, the model name): it leaves here replaced.
+  return redactValue({
     schema: 1,
     images: [{ role: 'subject', path: String(image.path), sha256: createHash('sha256').update(image.bytes).digest('hex') }],
     persona: persona.id,
@@ -545,7 +583,7 @@ export async function judgeImage({ image, rubric, persona, config, asks = DEFAUL
     cells: ids.map((id) => buildCell(id, scoresByCriterion[id])),
     findings,
     usage: { calls, retries: 0, input_tokens: inputTokens, output_tokens: outputTokens },
-  };
+  }, [cfg.apiKey]);
 }
 
 // ── Command ───────────────────────────────────────────────────────────────────
@@ -557,6 +595,11 @@ function keyFromEnv(provider, env) {
   return undefined;
 }
 
+/** Every key the environment holds for any provider: all of them are redacted from the output. */
+function keysInEnv(env) {
+  return Object.values(PROVIDERS).flatMap((p) => p.keyEnvs).map((name) => env[name]).filter((v) => typeof v === 'string' && v.length > 0);
+}
+
 /**
  * `simman judge`. Returns an exit code and never throws.
  * @param {string[]} argv  the arguments after `judge`
@@ -564,9 +607,13 @@ function keyFromEnv(provider, env) {
  * @param {{env?:object, fetch?:typeof fetch}} [deps]
  */
 export async function judgeCommand(argv, io = {}, deps = {}) {
-  const log = io.log || console.log;
-  const errLog = io.errLog || console.error;
   const env = deps.env || process.env;
+  // Nothing reaches stdout or stderr before every key is replaced in it.
+  const secrets = keysInEnv(env);
+  const rawLog = io.log || console.log;
+  const rawErrLog = io.errLog || console.error;
+  const log = (text) => rawLog(redactSecrets(text, secrets));
+  const errLog = (text) => rawErrLog(redactSecrets(text, secrets));
 
   try {
     let parsed;
