@@ -73,11 +73,52 @@ deterministic primitives.
 | `tapRole` | `{ "role"?: string, "name"?: string }` | Tap element by ARIA role (defaults to `button`), optionally narrowed by accessible name |
 | `tapText` | `{ "text": string }` | Tap element whose visible text matches |
 | `wait` | `{ "ms"?: number, "selector"?: string }` | Wait for duration (ms) or for selector to appear |
-| `capture` | `{ "name": string, "width"?: number, "height"?: number }` | Save a full-page PNG under `--captures`; the step passes only when the file is written |
+| `capture` | `{ "name": string, "width"?: number, "height"?: number, "viewport"?: boolean }` | Save a full-page PNG under `--captures`; the step passes only when the file is written. With `"viewport": true` the PNG is the visible viewport only and the viewport size is left unchanged (not combinable with `width` or `height`) |
 
 For native `fill`, a value written as `{{waitFile:/absolute/path}}` waits for
 that file to contain non-empty text, trims it, and fills the field. The wait is
 bounded by `SIMMAN_WAITFILE_TIMEOUT_MS` (default 60 seconds).
+
+In a scenario file the viewport option is written beside the name:
+`do: { capture: home, viewport: true }`. Without it a capture is full-page, as before.
+
+### Run options: `--report`, `--build-id`, `--skip-verify`
+
+`simman run <scenario> --report <file>` also writes a run report to `<file>` (JSON) and
+each step's viewport-sized screenshot to `<file>.steps/NN.png` (`NN` is the zero-based step
+index). Neither may exist before the run; the folder is created with mode 0700 and every
+file with mode 0600. What is printed on stdout does not change.
+
+The report is built from a fixed list of fields; nothing else is written:
+
+| Key | Meaning |
+|-----|---------|
+| `schema` | `1`. A reader rejects another version and any key it does not know |
+| `scenario` | The scenario id |
+| `result` | `"pass"` or `"fail"` |
+| `simman_sha` | The value of `--build-id`, or `null` |
+| `models` | The model name per role (`grounding`, `verify`, `synth`) |
+| `device` | `WxH[@scale][,touch]` |
+| `read_only`, `skip_verify` | Whether the run had `--read-only` and `--skip-verify` |
+| `steps[]` | One entry per step, below |
+| `usage` | Optional; absent while no provider reports token usage |
+
+Each step holds `action`, `result` (`"pass"` or `"fail"`), `basis` (`truth`, `native-act` or
+`vision-verify`), `screenshot` (relative to the report's folder, or `null`), `page_origin`
+(scheme, host and port of the page when the step ended; no path or query), `console[]`,
+`page_errors[]`, `failed_requests[]` (`{ method, url, error }`, or `{ method, url, status }`
+for an HTTP status of 400 or more), `blocked[]` (`{ method, url }`) and `timing_ms`.
+Console messages and page errors are page-controlled text: each is cut to 500 characters, at
+most 50 are kept per step, control characters are removed, and a URL inside one is redacted.
+Every URL in the report has its credentials and fragment removed and every query value
+replaced, as in the `blocked` list.
+
+`--build-id <id>` is stored as `simman_sha`, as given. SimMan does not look it up.
+
+`--skip-verify` is opt-in: a native step then makes no vision verify call (its act, or its
+truth signal, decides it), and a `vision` step is still verified. A scenario with no
+`vision` step then needs no API key. It is a command-line flag only; a config or scenario
+file cannot turn it on.
 
 ### `how: "vision"`
 

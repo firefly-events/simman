@@ -34,6 +34,9 @@
  *   capture: "<screen-name>" (+ width, height)      → native full-page PNG at
  *            <--captures dir>/<screen-name>.png; width/height (200..4000) set
  *            the viewport first. The step passes when the file is written.
+ *            (+ viewport: true) → a PNG of the visible viewport only; the
+ *            viewport size is left unchanged, so it cannot be combined with
+ *            width or height.
  */
 import { readFileSync } from 'node:fs';
 import yaml from 'js-yaml';
@@ -97,6 +100,13 @@ function compileStep(step, i, source) {
       if (step.do[side] === undefined) continue;
       if (!viewportSide(step.do[side])) throw err(`${at}: capture ${side} must be an integer from 200 to 4000`, source);
       args[side] = step.do[side];
+    }
+    if (step.do.viewport !== undefined) {
+      if (typeof step.do.viewport !== 'boolean') throw err(`${at}: capture viewport must be true or false`, source);
+      if (step.do.viewport && (args.width !== undefined || args.height !== undefined)) {
+        throw err(`${at}: capture takes viewport: true or a width/height, not both`, source);
+      }
+      if (step.do.viewport) args.viewport = true;
     }
     ov = { how: 'native', act: 'capture', args };
   } else { // vision

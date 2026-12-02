@@ -39,6 +39,8 @@ to autonomous UI testing. (We use the Gemini API directly; not affiliated with G
   it at the gate, and the approved plan is saved as a plain scenario YAML and run.
   Agent proposes, human disposes.
 - **`simman doctor`** — preflight providers and browser
+- **`simman run --report <file>`** — a run report built from a fixed field list, with
+  a screenshot, console messages, page errors, failed requests and timing per step
 - User-defined **truth signals** — declare your app's own DOM/network ground truth
   per step (`kind: network` / `kind: element_enabled`); authoritative over the
   vision judge when declared
@@ -130,6 +132,27 @@ value. SimMan validates the file before browser/model work and reports only its
 path; cookies and local-storage tokens are never included in reports, captures,
 plans, or errors.
 
+### Run report
+
+`simman run <scenario> --report run.json` writes a run report to `run.json` and each
+step's viewport-sized screenshot to `run.json.steps/NN.png` (the folder mode 0700, the
+files 0600; neither may exist before the run). stdout is unchanged. The report holds
+only a fixed list of fields — the scenario id, the result, `--build-id` as
+`simman_sha`, the model name per role, the device, `read_only`, `skip_verify`, and per
+step its result, basis, screenshot, page origin, console messages, page errors, failed
+and blocked requests and timing — never a key, an environment variable or a query
+value. See `docs/overlay-schema.md` for the fields.
+
+`--skip-verify` turns off the vision verify call of native steps (a `vision` step is
+still verified), so a scenario with no `vision` step runs with no API key, for example
+one that only navigates and captures. A capture step takes `viewport: true` for an
+image of the visible viewport instead of the full page.
+
+SimMan launches its browser with the environment minus every provider key variable
+(and any other variable whose name ends in `_API_KEY`). If you pass in a page from a
+browser you launched, launch it the same way: `browserEnv()` in
+`engine/browser-context.mjs` returns such an environment.
+
 ### Request blocking
 
 Use repeatable `--block <pattern>` flags, or a `block` array in config, to abort
@@ -160,7 +183,13 @@ host each; list the base URL's origin too). A request to any other origin is
 aborted and listed like any blocked request: a link to another port, a redirect
 to another host, a `goto` with an absolute URL. A popup or new tab that opens
 on another origin, or whose first navigation was aborted, is closed. Speculation
-rules are switched off, so no prefetch or prerender reaches another origin.
+rules are switched off: a rule set in the page, added by script through the DOM
+methods that insert nodes or set an element's text, or named in a
+`Speculation-Rules` response header is made inert or refused before Chromium acts on
+it. This is done by a script SimMan adds to every page, not by a browser switch, so a
+way of adding rules that it does not cover would not be caught.
+
+Under `--read-only` the browser context SimMan creates blocks service workers.
 
 Where the rules are applied:
 
@@ -179,7 +208,9 @@ Where the rules are applied:
 What stays outside: WebSockets opened by a worker (dedicated, shared or
 service), and the frames sent over a socket the rules allowed. With a page you
 pass in yourself, the backstop applies to the whole browser while the run lasts,
-and the policy is removed when the run returns. At most 500 blocked requests are
+and the policy is removed when the run returns; a service worker that was already
+running in that browser before the run can still follow a redirect to another
+origin, so create such a context with `serviceWorkers: 'block'`. At most 500 blocked requests are
 listed; the report counts the rest in `blockedDropped`.
 
 Truth signals are user-defined — declare your own app's ground truth per step:

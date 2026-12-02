@@ -14,6 +14,8 @@
  *      Retry ≤3. DOM-snap OFF by default (SNAP_R=0).
  *   3. Hybrid V&V: truth-signal (cta_enabled=DOM, posted=network) authoritative; vision recorded
  *      alongside; divergence flagged. Vision unreliable for ephemeral toasts / enabled-state.
+ *      The one opt-in exception: with opts.skipVerify (`simman run --skip-verify`) a native step makes
+ *      no vision verify call; a `vision` step is always verified. It is never on by default.
  *
  * Exports (library surface):
  *   locate(page, label, fullPage, opts) → { found, ix, iy, W, H, raw }
@@ -22,6 +24,9 @@
  *   visionTap(page, label, opts)        → { found, clicked, topmost, ... }
  *   native(page, step, opts)            → Promise<void>
  *   runFlow(page, scenario, binding, opts) → RunReport
+ *     opts.evidence — optional sink; after each step runFlow awaits opts.evidence.step(entry) with
+ *       { i, screenshot (viewport PNG buffer or null), page_origin, console[], page_errors[],
+ *       failed_requests[], blocked[], timing_ms }. The RunReport it returns gains no field.
  *
  * Config env vars:
  *   MLX_URL      — MLX completions endpoint (default: http://localhost:8089/v1/chat/completions)
@@ -37,7 +42,10 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { askVision, resolveProviderConfig } from './providers.mjs';
-import { createBlockState, installBlockRouting, installRedirectGuard, removeBlockRouting, storageStateError, validateStorageState } from './browser-context.mjs';
+import {
+  browserEnv, createBlockState, EVIDENCE_ENTRY_LIMIT, evidenceText, installBlockRouting, installRedirectGuard, READ_ONLY_RULE,
+  redactUrl, removeBlockRouting, storageStateError, validateStorageState,
+} from './browser-context.mjs';
 
 // ─── Default config (env-driven; overridable per-call via opts) ──────────────
 
@@ -101,6 +109,12 @@ function currentViewport(page, opts = {}) {
     if (viewport?.width && viewport?.height) return viewport;
   } catch { /* use the configured fallback */ }
   return opts.viewport || DEFAULTS.viewport;
+}
+
+// The network-idle wait after a navigation: Playwright's default (30 s) unless opts.idleTimeoutMs bounds it.
+function waitForIdle(page, opts = {}) {
+  const ms = Number(opts.idleTimeoutMs);
+  return page.waitForLoadState('networkidle', ...(Number.isFinite(ms) && ms > 0 ? [{ timeout: ms }] : [])).catch(() => {});
 }
 
 // ─── DOM settle ──────────────────────────────────────────────────────────────
@@ -343,7 +357,7 @@ export async function native(page, step, opts = {}) {
     case 'goto': {
       const url = args.url || (base + (args.path || '/'));
       await page.goto(url, { waitUntil: 'domcontentloaded' });
-      await page.waitForLoadState('networkidle').catch(() => {});
+      await waitForIdle(page, opts);
       break;
     }
     case 'fill': {
@@ -410,18 +424,24 @@ export async function native(page, step, opts = {}) {
     case 'capture': {
       // A full-page PNG of the current screen, named by the scenario, for a
       // caller that compares it with a design (hive-ultra wireframe call-outs).
+      // With `viewport: true` the PNG is the visible viewport only, and the
+      // viewport size is left as it is (the device size comes from --device).
       if (!opts.capturesDir) throw new Error('capture needs a captures directory (--captures <dir>)');
       if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(String(args.name ?? ''))) {
         throw new Error(`capture needs a screen name; got ${JSON.stringify(args.name)}`);
       }
-      if (args.width !== undefined || args.height !== undefined) {
+      const viewportOnly = args.viewport === true;
+      if (viewportOnly && (args.width !== undefined || args.height !== undefined)) {
+        throw new Error('capture takes viewport or a width/height, not both');
+      }
+      if (!viewportOnly && (args.width !== undefined || args.height !== undefined)) {
         const current = page.viewportSize?.() || opts.viewport || DEFAULTS.viewport;
         await page.setViewportSize({ width: args.width ?? current.width, height: args.height ?? current.height });
       }
       await settle(page);
       await mkdir(opts.capturesDir, { recursive: true });
       const file = join(opts.capturesDir, `${args.name}.png`);
-      await writeFile(file, await page.screenshot({ fullPage: true }));
+      await writeFile(file, await page.screenshot({ fullPage: !viewportOnly }));
       return { capture: file };
     }
     default:
@@ -581,6 +601,25 @@ export async function runFlow(page, scenario, binding, opts = {}) {
   };
   page.on('request', onRequest);
 
+  // Evidence per step, only for a caller that passes a sink. Page-controlled text is bounded and cleaned,
+  // and every URL is redacted as a blocked request's is, before it is kept.
+  const sink = opts.evidence && typeof opts.evidence.step === 'function' ? opts.evidence : null;
+  let seen = null;
+  const keep = (list, make) => {
+    if (!seen || seen[list].length >= EVIDENCE_ENTRY_LIMIT) return;
+    try { seen[list].push(make()); } catch { /* a closing page */ }
+  };
+  const listeners = sink ? {
+    console: (msg) => keep('console', () => evidenceText(`${msg.type()}: ${msg.text()}`)),
+    pageerror: (error) => keep('page_errors', () => evidenceText(error?.message ?? error)),
+    requestfailed: (req) => keep('failed_requests', () => ({ method: String(req.method()), url: redactUrl(req.url()), error: evidenceText(req.failure?.()?.errorText ?? 'failed') })),
+    response: (res) => {
+      const status = typeof res.status === 'function' ? res.status() : 0;
+      if (status >= 400) keep('failed_requests', () => ({ method: String(res.request().method()), url: redactUrl(res.url()), status }));
+    },
+  } : {};
+  for (const [event, fn] of Object.entries(listeners)) page.on(event, fn);
+
   const report = [];
 
   try {
@@ -589,6 +628,8 @@ export async function runFlow(page, scenario, binding, opts = {}) {
       const b = (binding.steps && binding.steps[i]) || {};
       const rec = { i, action: step.action, expected: step.expected, how: b.how };
       if (blockState) blockState.active = { i, action: step.action };
+      const started = Date.now();
+      if (sink) seen = { console: [], page_errors: [], failed_requests: [] };
 
       // Setup primitives (pre-action, native only)
       for (const s of (b.setup || [])) {
@@ -615,6 +656,8 @@ export async function runFlow(page, scenario, binding, opts = {}) {
       const isNativeCapture = b.how !== 'vision' && b.act === 'capture';
       if (isNativeCapture) {
         rec.verify = { pass: !!rec.capture, why: rec.capture ? 'capture written' : 'no capture written' };
+      } else if (opts.skipVerify === true && b.how !== 'vision') {
+        // --skip-verify: a native step makes no vision call; its act (or its truth) decides it.
       } else {
         await page.waitForTimeout(500);
         try {
@@ -642,6 +685,7 @@ export async function runFlow(page, scenario, binding, opts = {}) {
       rec.pass = verdict.pass;
       rec.passBasis = verdict.basis;
       report.push(rec);
+      if (sink) await sink.step(await stepEvidence(page, i, started, seen, blockState));
 
       if (opts.onStep) opts.onStep(rec);
     }
@@ -649,6 +693,7 @@ export async function runFlow(page, scenario, binding, opts = {}) {
     report.push({ fatal: String(e.message || e).split('\n')[0] });
   } finally {
     page.off('request', onRequest);
+    for (const [event, fn] of Object.entries(listeners)) page.off(event, fn);
   }
 
   const steps = report.filter((r) => !r.fatal);
@@ -684,6 +729,21 @@ export async function runFlow(page, scenario, binding, opts = {}) {
   };
 }
 
+/** One step's evidence: its timing, a viewport screenshot, the page's origin and what was seen during it. */
+async function stepEvidence(page, i, started, seen, blockState) {
+  const timing_ms = Date.now() - started;
+  let screenshot = null;
+  try { screenshot = await page.screenshot({ fullPage: false }); } catch { /* no image for this step */ }
+  let page_origin = null;
+  try {
+    const origin = new URL(page.url()).origin;
+    page_origin = origin === 'null' ? null : origin;
+  } catch { /* no URL */ }
+  const blocked = (blockState?.blocked || []).filter((x) => x.i === i).slice(0, EVIDENCE_ENTRY_LIMIT)
+    .map((x) => ({ method: String(x.method), url: redactUrl(x.url) }));
+  return { i, screenshot, page_origin, console: seen.console, page_errors: seen.page_errors, failed_requests: seen.failed_requests, blocked, timing_ms };
+}
+
 function hasAllowedPost(networkState, blockState) {
   return networkState.postRequests.some((r) =>
     !networkState.blockedRequests?.has(r.request) && !blockState?.blockedRequestKeys?.has(`${r.method} ${r.url}`));
@@ -708,6 +768,12 @@ function hasAllowedPost(networkState, blockState) {
 //   baseUrl/coords/viewport/headless — optional overrides
 //   page           — optional pre-built Playwright Page (caller owns teardown)
 //   onStep         — optional per-step callback
+//   skipVerify     — true: native steps make no vision verify call (opt-in; vision steps still verify)
+//   evidence       — optional per-step evidence sink (see runFlow)
+//   idleTimeoutMs  — bound on each network-idle wait (default: Playwright's 30 s)
+//
+// SimMan's own browser is launched with the environment minus every provider key variable, and under
+// --read-only its context blocks service workers.
 
 export async function runActualFlow(options = {}) {
   const {
@@ -715,7 +781,7 @@ export async function runActualFlow(options = {}) {
     mlxEndpoint, mlxModel,
     snapDom = false, retryLimit, stepTimeoutMs,
     baseUrl, coords, viewport, headless = true,
-    page: providedPage, onStep, capturesDir,
+    page: providedPage, onStep, capturesDir, skipVerify = false, evidence, idleTimeoutMs,
     deviceScaleFactor = 1, isMobile = false, hasTouch = false, storageState, block = [],
     // Provider selection (optional). `provider` sets a global default; `grounding`
     // and `verify` are per-role override blocks ({ provider, model, endpoint, apiKey }).
@@ -749,6 +815,9 @@ export async function runActualFlow(options = {}) {
     storageState: selectedStorageState,
     block,
     provider, grounding, verify,
+    skipVerify: skipVerify === true,
+    evidence,
+    idleTimeoutMs,
   };
 
   // Caller supplied a page → run directly; caller owns navigation + teardown.
@@ -768,7 +837,8 @@ export async function runActualFlow(options = {}) {
 
   // Otherwise own the full Playwright lifecycle.
   const { chromium } = await import('playwright');
-  const browser = await chromium.launch({ headless });
+  // The browser and every process it starts (the renderer that draws page content included) get no key.
+  const browser = await chromium.launch({ headless, env: browserEnv() });
   let context, blockState;
   try {
     const contextOptions = {
@@ -777,6 +847,7 @@ export async function runActualFlow(options = {}) {
       isMobile: opts.isMobile,
       hasTouch: opts.hasTouch,
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
+      ...(block.includes(READ_ONLY_RULE) ? { serviceWorkers: 'block' } : {}),
     };
     try {
       context = await browser.newContext(contextOptions);
@@ -791,7 +862,7 @@ export async function runActualFlow(options = {}) {
     await installRedirectGuard(context, page, blockState);
     try {
       await page.goto(opts.baseUrl + '/', { waitUntil: 'domcontentloaded' });
-      await page.waitForLoadState('networkidle').catch(() => {});
+      await waitForIdle(page, opts);
     } catch (error) {
       if (blockState.blocked.length) return blockedNavigationReport(scenario, overlay, opts, blockState);
       throw error;

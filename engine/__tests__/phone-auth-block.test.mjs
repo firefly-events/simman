@@ -762,6 +762,8 @@ test('[SEC] shutdown: a page that POSTs on a 5 ms timer gets no write through af
       scenario: { id: 'timer', steps: [{ action: 'Wait', expected: 'ready' }] },
       overlay: { scenario: 'timer', steps: [{ how: 'native', act: 'wait', args: { ms: 1000 } }] },
       baseUrl: a.origin, block: [READ_ONLY_RULE, allowOriginRule([a.origin])],
+      // The page never goes network-idle; a short idle bound keeps the test from waiting 30 s per run.
+      idleTimeoutMs: 1000,
     });
     assert.ok((report.blocked?.length ?? 0) > 0, 'the page did not run its timer');
   }
@@ -900,7 +902,7 @@ test('[SEC] --allow-origin: speculation rules (in the page, inserted by script, 
   if (!c) return;
   for (const path of ['/static', '/dynamic', '/header']) {
     await c.page.goto(`${a.origin}${path}`);
-    await c.page.hover('a').catch(() => {});
+    await c.page.hover('a', { timeout: 500 }).catch(() => {});
     await settle(1200);
   }
   assert.ok(a.hits.includes('GET /rules.json'), 'the header rule set was not requested');
@@ -918,4 +920,63 @@ test('[SEC] the backstop is removed with the policy on a caller-owned page', asy
   await c.page.evaluate(async () => { try { await fetch('/w2', { method: 'POST', body: 'x' }); } catch {} });
   assert.deepEqual(a.writes(), ['POST /w2']);
   await c.context.close();
+});
+
+// Speculation rules inserted by DOM routes the first version of the init script did not cover (PR 2
+// review): replaceChildren, Range insertNode and surroundContents, and rules text added to an empty
+// speculation-rules script already in the page. Each route prefetches its own URL on B.
+const SPECULATION_ROUTES = {
+  'replace-children': `const s = document.createElement('script'); s.type = 'speculationrules'; s.text = RULES; document.head.replaceChildren(s);`,
+  'fragment-replace-children': `document.body.replaceChildren(document.createRange().createContextualFragment('<script type="speculationrules">' + RULES + '</' + 'script>'));`,
+  'range-insert-node': `const s = document.createElement('script'); s.type = 'speculationrules'; s.text = RULES; const r = document.createRange(); r.selectNodeContents(document.body); r.insertNode(s);`,
+  'range-surround-contents': `const s = document.createElement('script'); s.type = 'speculationrules'; const r = document.createRange(); r.selectNodeContents(document.getElementById('t')); r.surroundContents(s);`,
+  'text-set-later': `const s = document.createElement('script'); s.type = 'speculationrules'; document.head.replaceChildren(s); s.textContent = RULES;`,
+  'text-node-appended-later': `const s = document.createElement('script'); s.type = 'speculationrules'; document.head.replaceChildren(s); s.appendChild(document.createTextNode(RULES));`,
+};
+
+async function speculationRoutes(t, rules) {
+  let bOrigin = '';
+  const pages = {};
+  for (const [name, code] of Object.entries(SPECULATION_ROUTES)) {
+    pages[`/${name}`] = (req, res) => {
+      const rulesText = JSON.stringify({ prefetch: [{ source: 'list', urls: [`${bOrigin}/prefetch-${name}`] }] });
+      const body = name === 'range-surround-contents' ? `<p id="t">${rulesText}</p>` : '<p>x</p>';
+      html(`${body}<script>const RULES = ${JSON.stringify(rulesText)}; ${code}</script>`)(req, res);
+    };
+  }
+  const { a, b } = await listenerPair(t, { a: pages });
+  bOrigin = b.origin;
+  const c = await confined(t, rules(a.origin));
+  if (!c) return null;
+  for (const name of Object.keys(SPECULATION_ROUTES)) {
+    await c.page.goto(`${a.origin}/${name}`);
+    await settle(1200);
+  }
+  await c.context.close();
+  return b.hits;
+}
+
+test('[SEC] --allow-origin: speculation rules inserted by replaceChildren, Range insertNode or surroundContents, or as text added to an empty rules script, never prefetch an unlisted origin', async (t) => {
+  const hits = await speculationRoutes(t, (a) => [allowOriginRule([a])]);
+  if (hits === null) return;
+  assert.deepEqual(hits, [], 'a speculative request reached B');
+});
+
+test('control: without an origin allowlist the same pages do prefetch from B (the routes are live)', async (t) => {
+  const hits = await speculationRoutes(t, () => [READ_ONLY_RULE]);
+  if (hits === null) return;
+  for (const name of Object.keys(SPECULATION_ROUTES)) assert.ok(hits.includes(`GET /prefetch-${name}`), `${name} did not prefetch: ${JSON.stringify(hits)}`);
+});
+
+test('runActualFlow: idleTimeoutMs bounds the network-idle wait on a page that never goes idle', async (t) => {
+  const { a } = await listenerPair(t, { a: { '/': html(`<script>setInterval(() => fetch('/poll').catch(() => {}), 50);</script>`) } });
+  try { await (await chromium.launch()).close(); } catch (error) { t.skip(`no browser: ${error.message}`); return; }
+  const started = Date.now();
+  const report = await runActualFlow({
+    scenario: { id: 'busy', steps: [{ action: 'Open', expected: 'open' }] },
+    overlay: { scenario: 'busy', steps: [{ how: 'native', act: 'goto', args: { path: '/' } }] },
+    baseUrl: a.origin, skipVerify: true, idleTimeoutMs: 500,
+  });
+  assert.equal(report.flowPassed, true);
+  assert.ok(Date.now() - started < 10_000, `the run took ${Date.now() - started} ms`);
 });

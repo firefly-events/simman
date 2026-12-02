@@ -64,6 +64,9 @@ function routeMatches(pattern, url) {
 
 export function browserHarness(t, {
   initialRequests = [], actionRequests = [], firstLocateAbsent = false, contextError,
+  // trackUrl: the page answers url() with the last URL it went to. onAction(page, n): runs after the
+  // n-th click or tap (and its requests), so a test can emit page events during a step.
+  trackUrl = false, onAction,
 } = {}) {
   const h = { contexts: [], routes: [], aborted: [], continued: [], clicks: [], taps: [], events: [], prompts: [], screenshots: [], scrolls: [] };
   let action = 0;
@@ -103,6 +106,8 @@ export function browserHarness(t, {
         const scale = options.deviceScaleFactor ?? 1;
         const routes = [];
         const page = new EventEmitter();
+        let current = 'about:blank';
+        if (trackUrl) page.url = () => current;
         const context = {
           route: async (pattern, handler) => { h.routes.push({ pattern, handler }); routes.push({ pattern, handler }); h.events.push(['route']); },
           unroute: async (pattern, handler) => {
@@ -128,7 +133,9 @@ export function browserHarness(t, {
         h.dispatch = dispatch;
         const click = async (sink, point) => {
           sink.push(point);
-          for (const request of (actionRequests[action++] || [])) await dispatch(request);
+          const n = action++;
+          for (const request of (actionRequests[n] || [])) await dispatch(request);
+          if (onAction) await onAction(page, n);
         };
         const locator = {
           count: async () => 1, first() { return this; }, filter() { return this; },
@@ -142,6 +149,7 @@ export function browserHarness(t, {
           setViewportSize: async (next) => { viewport = next; },
           goto: async (url) => {
             h.events.push(['goto', url]);
+            current = url;
             await dispatch({ url, method: 'GET' });
             for (const request of initialRequests) await dispatch(request);
           },

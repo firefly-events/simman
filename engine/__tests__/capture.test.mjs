@@ -134,3 +134,97 @@ test('a truth signal cannot report a native capture pass when no file was writte
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ── the viewport option ───────────────────────────────────────────────────────
+
+/** A PNG header of the given size (enough for a size check; no image decoder runs). */
+function sizedPng(width, height) {
+  const buf = Buffer.alloc(24);
+  PNG.copy(buf);
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+const pngSize = (buf) => ({ width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) });
+
+/** A page whose document is 3000 px tall: a full-page shot is that tall, a viewport shot is the viewport. */
+function sizedPage(sink, size = { width: 390, height: 844 }) {
+  const page = fakePage(sink, size);
+  page.screenshot = async (o = {}) => {
+    const viewport = page.viewportSize();
+    sink.push({ op: 'screenshot', fullPage: o.fullPage, viewport: { ...viewport } });
+    return sizedPng(viewport.width, o.fullPage ? 3000 : viewport.height);
+  };
+  return page;
+}
+
+test('a capture step with viewport: true compiles to a capture act with the option', () => {
+  const { overlay } = parseScenario(scenarioWith({ capture: 'home', viewport: true }));
+  assert.deepEqual(overlay.steps[0], { how: 'native', act: 'capture', args: { name: 'home', viewport: true } });
+  const off = parseScenario(scenarioWith({ capture: 'home', viewport: false }));
+  assert.deepEqual(off.overlay.steps[0], { how: 'native', act: 'capture', args: { name: 'home' } });
+});
+
+test('the viewport option is refused together with a width or a height, and when it is not a boolean', () => {
+  for (const extra of [{ width: 412 }, { height: 915 }, { width: 412, height: 915 }]) {
+    assert.throws(() => parseScenario(scenarioWith({ capture: 'home', viewport: true, ...extra })), /viewport: true or a width\/height, not both/, JSON.stringify(extra));
+  }
+  for (const viewport of ['true', 1, null]) {
+    assert.throws(() => parseScenario(scenarioWith({ capture: 'home', viewport })), /viewport must be true or false/, String(viewport));
+  }
+});
+
+test('capture with the viewport option writes a viewport-sized PNG and leaves the viewport size unchanged', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'simman-capture-'));
+  try {
+    const sink = [];
+    const page = sizedPage(sink);
+    const before = { ...page.viewportSize() };
+    const out = await native(page, { act: 'capture', args: { name: 'home', viewport: true } }, { capturesDir: dir });
+    assert.deepEqual(pngSize(readFileSync(out.capture)), before, 'the PNG is not the size of the viewport');
+    assert.deepEqual(page.viewportSize(), before, 'the viewport size changed');
+    assert.ok(!sink.some((s) => s.op === 'viewport'), 'the viewport was set');
+    assert.deepEqual(sink.at(-1), { op: 'screenshot', fullPage: false, viewport: before });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('capture without the option still writes a full-page PNG', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'simman-capture-'));
+  try {
+    const page = sizedPage([]);
+    const out = await native(page, { act: 'capture', args: { name: 'full' } }, { capturesDir: dir });
+    assert.deepEqual(pngSize(readFileSync(out.capture)), { width: 390, height: 3000 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the native act refuses the viewport option with a size before it touches the page', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'simman-capture-'));
+  try {
+    const sink = [];
+    await assert.rejects(native(sizedPage(sink), { act: 'capture', args: { name: 'x', viewport: true, width: 500 } }, { capturesDir: dir }), /not both/);
+    assert.deepEqual(sink, [], 'the viewport or a screenshot was touched');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a scenario with a viewport capture and a full-page capture writes one of each kind in runFlow', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'simman-capture-'));
+  try {
+    const text = 'id: cap\nsteps:\n'
+      + '  - { action: view, expected: stored, do: { capture: home-viewport, viewport: true } }\n'
+      + '  - { action: full, expected: stored, do: { capture: home-full } }\n';
+    const { scenario, overlay } = parseScenario(text);
+    const page = sizedPage([]);
+    const report = await runFlow(page, scenario, overlay, { capturesDir: dir, verify: { provider: 'none-configured' } });
+    assert.equal(report.flowPassed, true, JSON.stringify(report.steps));
+    assert.deepEqual(pngSize(readFileSync(join(dir, 'home-viewport.png'))), { width: 390, height: 844 });
+    assert.deepEqual(pngSize(readFileSync(join(dir, 'home-full.png'))), { width: 390, height: 3000 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
