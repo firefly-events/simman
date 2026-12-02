@@ -295,3 +295,81 @@ test('a top-level endpoint is rejected when every role is hosted, by default or 
     assert.equal(r.verify.provider, 'google');
   });
 });
+
+// ── the judge role (PR 4) ────────────────────────────────────────────────────
+
+import { ROLES } from '../config.mjs';
+
+test('judge is a role like grounding, verify and synth', () => {
+  assert.deepEqual([...ROLES], ['grounding', 'verify', 'synth', 'judge']);
+  const r = resolveProviders({ flags: {}, env: { GEMINI_API_KEY: 'k' }, cwd: '/nonexistent-cwd' });
+  assert.deepEqual(r.judge, r.verify, 'with no judge block the judge resolves as any role does');
+});
+
+test('a judge block resolves its own provider, model, temperature and thinking; the other roles keep theirs', () => {
+  withConfig('provider: google\njudge: { provider: anthropic, model: claude-sonnet-4-6, temperature: 0, thinking: 0, maxTokens: 2048 }\n', (dir) => {
+    const r = resolveProviders({ flags: {}, env: { GEMINI_API_KEY: 'g-stand-in', ANTHROPIC_API_KEY: 'a-stand-in' }, cwd: dir });
+    assert.equal(r.judge.provider, 'anthropic');
+    assert.equal(r.judge.model, 'claude-sonnet-4-6');
+    assert.equal(r.judge.apiKey, 'a-stand-in');
+    assert.equal(r.judge.temperature, 0);
+    assert.equal(r.judge.thinking, 0);
+    for (const role of ['grounding', 'verify', 'synth']) {
+      assert.equal(r[role].provider, 'google', role);
+      assert.equal(r[role].model, HOSTED_DEFAULT_MODELS.google, role);
+      assert.equal(r[role].apiKey, 'g-stand-in', role);
+      for (const k of ['temperature', 'thinking']) assert.equal(Object.hasOwn(r[role], k), false, `${role}.${k}`);
+    }
+  });
+});
+
+test('the judge\'s settings are checked against its own provider', () => {
+  for (const text of [
+    'judge: { provider: anthropic, temperature: 1.5 }\n',
+    'judge: { provider: openai, thinking: 0 }\n',
+    'judge: { provider: anthropic, thinking: 512 }\n',
+  ]) {
+    withConfig(text, (dir) => {
+      assert.throws(() => resolveProviders({ flags: {}, env: {}, cwd: dir }), (e) => e.code === 'CONFIG_INVALID' && /^judge\./.test(e.message), text);
+    });
+  }
+});
+
+test('[SEC MAJ-3] a judge block that gives a hosted provider an endpoint is rejected before any call', () => {
+  for (const provider of ['google', 'anthropic', 'openai']) {
+    withConfig(`judge: { provider: ${provider}, endpoint: "https://proxy.example/v1" }\n`, (dir) => {
+      assert.throws(() => resolveProviders({ flags: {}, env: {}, cwd: dir }), (e) => e.code === 'CONFIG_INVALID' && /^judge: .*host is fixed/.test(e.message), provider);
+    });
+  }
+});
+
+test('[SEC MAJ-3] a judge call goes to its provider\'s fixed https host with the key in one header and no query string', async () => {
+  const hosts = { google: 'generativelanguage.googleapis.com', anthropic: 'api.anthropic.com', openai: 'api.openai.com' };
+  const key = 'judge-stand-in-0000-not-real';
+  for (const [provider, host] of Object.entries(hosts)) {
+    await withConfig(`judge: { provider: ${provider}, model: "m?key=x#y" }\n`, async (dir) => {
+      const env = Object.fromEntries(KEY_ENVS[provider].map((n) => [n, key]));
+      const r = resolveProviders({ flags: {}, env, cwd: dir });
+      const saved = globalThis.fetch;
+      let seen;
+      globalThis.fetch = async (url, init) => { seen = { url: String(url), init }; return { ok: true, status: 200, text: async () => '{}' }; };
+      try { await askVision('aW1n', 'prompt', r.judge); } finally { globalThis.fetch = saved; }
+      const u = new URL(seen.url);
+      assert.equal(u.protocol, 'https:');
+      assert.equal(u.host, host);
+      assert.equal(u.search, '');
+      assert.equal(u.hash, '');
+      assert.equal(seen.url.includes(key) || seen.init.body.includes(key), false);
+      assert.equal(Object.values(seen.init.headers).filter((v) => String(v).includes(key)).length, 1, provider);
+    });
+  }
+});
+
+test('simman run\'s key check names grounding and verify only: a judge with no key is not missing', () => {
+  withConfig('grounding: { provider: mlx }\nverify: { provider: mlx }\nsynth: { provider: mlx }\njudge: { provider: anthropic }\n', (dir) => {
+    const r = resolveProviders({ flags: {}, env: {}, cwd: dir });
+    assert.equal(r.judge.apiKey, undefined);
+    assert.deepEqual(missingKeyRoles(r, ['grounding', 'verify']), []);
+    assert.deepEqual(missingKeyRoles(r, ['judge']), ['judge']);
+  });
+});

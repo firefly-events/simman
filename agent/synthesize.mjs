@@ -204,7 +204,7 @@ export async function synthesize({
       const prompt = attempt === 0
         ? basePrompt
         : `${basePrompt}\n\nYour previous attempt was invalid: ${lastErr}\nReturn corrected JSON only.`;
-      const raw = await askVision(withScreenshot ? ctx.screenshot : null, prompt, cfg);
+      const raw = (await askVision(withScreenshot ? ctx.screenshot : null, prompt, cfg)).text;
       lastRaw = String(raw);
       const plan = parsePlan(raw);
       if (!plan) { lastErr = 'output was not a valid plan JSON object'; continue; }

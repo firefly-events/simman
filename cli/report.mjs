@@ -7,7 +7,7 @@
  *
  * Also builds the run report file (`simman run --report <file>`) from an allowlist; see buildRunReport.
  */
-import { EVIDENCE_ENTRY_LIMIT, evidenceText, redactUrl } from '../engine/browser-context.mjs';
+import { EVIDENCE_ENTRY_LIMIT, evidenceText, evidenceUrl } from '../engine/browser-context.mjs';
 
 const GLYPH = { true: '✓', false: '✗' };
 
@@ -61,7 +61,7 @@ export function renderReport(report, opts = {}) {
 export const RUN_REPORT_SCHEMA = 1;
 /** Top-level keys, always written. */
 export const RUN_REPORT_KEYS = Object.freeze(['schema', 'scenario', 'result', 'simman_sha', 'models', 'device', 'read_only', 'skip_verify', 'steps']);
-/** Top-level keys written only when known (no provider reports token usage yet). */
+/** Top-level keys written only when known: `usage` when the run made at least one provider call. */
 export const RUN_REPORT_OPTIONAL_KEYS = Object.freeze(['usage']);
 /** Keys of each step. */
 export const RUN_REPORT_STEP_KEYS = Object.freeze(['action', 'result', 'basis', 'screenshot', 'page_origin', 'console', 'page_errors', 'failed_requests', 'blocked', 'timing_ms']);
@@ -84,7 +84,7 @@ function origin(value) {
 function requests(list) {
   if (!Array.isArray(list)) return [];
   return list.slice(0, EVIDENCE_ENTRY_LIMIT).filter((r) => r && typeof r === 'object').map((r) => {
-    const out = { method: method(r.method), url: redactUrl(r.url ?? '') };
+    const out = { method: method(r.method), url: evidenceUrl(r.url ?? '') };
     if (Number.isInteger(r.status)) out.status = r.status;
     else if (r.error !== undefined) out.error = evidenceText(r.error);
     return out;
@@ -120,7 +120,7 @@ export function modelNames(providers = {}) {
  * @param {boolean} [o.readOnly]
  * @param {boolean} [o.skipVerify]
  * @param {string|null} [o.buildId]
- * @param {object} [o.usage]            optional; only calls, input_tokens and output_tokens
+ * @param {object} [o.usage]            optional total usage of the run; only calls, input_tokens and output_tokens
  */
 export function buildRunReport({ scenarioId, engineReport = null, evidence = [], screenshots = {}, providers = {}, browser = {}, readOnly = false, skipVerify = false, buildId = null, usage } = {}) {
   const byStep = new Map((Array.isArray(evidence) ? evidence : []).filter((e) => e && Number.isInteger(e.i)).map((e) => [e.i, e]));

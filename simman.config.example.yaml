@@ -38,6 +38,14 @@ synth:
   # temperature: 0
   # thinking: 0                       # a token budget (0 = off) or minimal|low|medium|high
 
+# judge: scores a stored screenshot; `simman run` never calls it or asks for its key.
+# With no block it resolves like the other roles.
+# judge:
+#   provider: google
+#   model: gemini-2.5-flash
+#   temperature: 0
+#   thinking: 0
+
 # coords convention is inferred per grounding provider (mlx -> px, gemini -> norm);
 # uncomment to force one:
 # coords: px

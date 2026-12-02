@@ -183,7 +183,17 @@ export async function run(argv, io = {}) {
   }
   const evidence = [];
   const screenshots = {};
+  // Total usage of the run's provider calls: a call whose reply reported no usage (or that failed) is
+  // counted and adds no tokens.
+  const usage = { calls: 0, input_tokens: 0, output_tokens: 0 };
   const sink = {
+    usage: (u) => {
+      usage.calls += 1;
+      if (u && typeof u === 'object') {
+        if (Number.isFinite(u.input_tokens) && u.input_tokens > 0) usage.input_tokens += u.input_tokens;
+        if (Number.isFinite(u.output_tokens) && u.output_tokens > 0) usage.output_tokens += u.output_tokens;
+      }
+    },
     step: async (entry) => {
       const { screenshot, ...rest } = entry;
       if (screenshot) {
@@ -230,6 +240,7 @@ export async function run(argv, io = {}) {
       scenarioId: loaded.scenario.id, engineReport, evidence, screenshots,
       providers, browser: providers.browser, readOnly: providers.browser?.readOnly === true, skipVerify,
       buildId: buildId ?? null,
+      ...(usage.calls > 0 ? { usage } : {}),
     });
     try {
       writePrivate(reportFile, `${JSON.stringify(built, null, 2)}\n`);

@@ -244,27 +244,51 @@ export function redactUrl(url) {
     parsed.hash = '';
     for (const key of parsed.searchParams.keys()) parsed.searchParams.set(key, 'REDACTED');
     safeUrl = parsed.toString();
-  } catch { safeUrl = safeUrl.split('#')[0].replace(/([?&][^=&#]+)=([^&#]*)/g, '$1=[REDACTED]'); }
+  } catch {
+    // Not a URL the parser accepts: the fragment, every query value and anything before an `@` after `//`
+    // (credentials) go all the same.
+    safeUrl = safeUrl.split('#')[0].replace(/([?&][^=&#]+)=([^&#]*)/g, '$1=[REDACTED]').replace(/\/\/[^\s]*@/, '//');
+  }
   return safeUrl;
+}
+
+/** Longest URL kept as evidence (a failed or blocked request in the run report), in characters. */
+export const EVIDENCE_URL_LIMIT = 2048;
+
+/** A URL as evidence keeps it: redacted as redactUrl does, then cut to EVIDENCE_URL_LIMIT characters. */
+export function evidenceUrl(url) {
+  return redactUrl(url).slice(0, EVIDENCE_URL_LIMIT);
 }
 
 /** Longest console message or page error kept as evidence, in characters. */
 export const EVIDENCE_TEXT_LIMIT = 500;
 /** Most console messages, page errors or failed requests kept per step. */
 export const EVIDENCE_ENTRY_LIMIT = 50;
-// C0 and C1 controls (tab, CR and LF become a space) and the invisible format characters that can reorder
-// or hide text (bidirectional overrides and isolates, zero-width characters, the byte-order mark).
-const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+// Every control (Cc; tab, CR and LF become a space first) and format character (Cf: bidirectional controls,
+// zero-width characters, the byte-order mark, the soft hyphen, the Arabic letter mark, the Mongolian vowel
+// separator, interlinear annotation marks and the tag characters that can spell hidden text), the line and
+// paragraph separators (Zl, Zp), the variation selectors, and the invisible fillers (combining grapheme
+// joiner, Hangul fillers, Khmer inherent vowels, braille blank).
+const CONTROL_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u180B-\u180F\u034F\u115F\u1160\u17B4\u17B5\u2800\u3164\uFFA0]/gu;
 const URL_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()[\]{}`]+/gi;
+// After the URL pass, over the whole text: a query pair anywhere (a URL cut short by a bracket, a quote or a
+// non-breaking space, a scheme-relative `//host/?q=`) keeps its name only, its value running to the next
+// `&`, `#`, `;` or ASCII space; and credentials before an `@` after `//` are removed.
+const QUERY_PAIR_RE = /([?&;][^=\s&#?;]+=)[^&#; ]*/g;
+const USERINFO_RE = /\/\/[^/\s@]+@/g;
 
 /**
- * Page-controlled text (a console message, a page error) as evidence: control characters removed, every
- * URL in it redacted as a blocked request's is, cut to EVIDENCE_TEXT_LIMIT characters.
+ * Page-controlled text (a console message, a page error) as evidence: control and invisible format
+ * characters removed, every URL in it redacted as a blocked request's is, then every query value and every
+ * `user:password@` left anywhere in the text removed too, cut to EVIDENCE_TEXT_LIMIT characters.
  */
 export function evidenceText(text) {
   const raw = String(text ?? '').slice(0, EVIDENCE_TEXT_LIMIT * 8);
   const clean = raw.replace(/[\t\r\n]+/g, ' ').replace(CONTROL_RE, '');
-  return clean.replace(URL_IN_TEXT_RE, (u) => redactUrl(u)).slice(0, EVIDENCE_TEXT_LIMIT);
+  return clean.replace(URL_IN_TEXT_RE, (u) => redactUrl(u))
+    .replace(QUERY_PAIR_RE, '$1REDACTED')
+    .replace(USERINFO_RE, '//')
+    .slice(0, EVIDENCE_TEXT_LIMIT);
 }
 
 /** Provider key variables. The browser never inherits them, nor any other variable named *_API_KEY. */
@@ -354,8 +378,13 @@ export async function installRedirectGuard(context, page, state) {
  * nodes (on Node, Element, Document, DocumentFragment, CharacterData and Range) and in the setters that
  * give an element its text (textContent, innerHTML, innerText, outerText, text, data, nodeValue): each
  * wrapper first checks the node it changes (or a text node's parent) and every node it inserts, so rules
- * added to an empty speculation-rules script already in the page are inert too. Rules delivered by the
- * Speculation-Rules response header are refused by the backstop (their JSON is never delivered).
+ * added to an empty speculation-rules script already in the page are inert too; Text.splitText is wrapped the
+ * same way (a script whose type was changed after insertion is checked when its text is split). The two
+ * routes that write markup into a parsing document, document.write and document.writeln (while the page
+ * parses, or after document.open), refuse with a NotAllowedError: the parser runs no microtask checkpoint
+ * while a script is on the stack, so a rule set written that way would be read before any check. Rules
+ * delivered by the Speculation-Rules response header are refused by the backstop (their JSON is never
+ * delivered).
  */
 export const SPECULATION_RULES_OFF = `(() => {
   const off = (n) => {
@@ -389,6 +418,11 @@ export const SPECULATION_RULES_OFF = `(() => {
   wrap(DocumentFragment.prototype, ['append', 'prepend', 'replaceChildren']);
   wrap(CharacterData.prototype, ['appendData', 'insertData', 'replaceData', 'before', 'after', 'replaceWith']);
   wrap(Range.prototype, ['insertNode', 'surroundContents'], (r) => r.startContainer);
+  wrap(Text.prototype, ['splitText']);
+  for (const name of ['write', 'writeln']) {
+    const refuse = { [name]() { throw new DOMException('document.' + name + ' is refused under an origin allowlist', 'NotAllowedError'); } }[name];
+    Object.defineProperty(Document.prototype, name, { configurable: false, enumerable: true, writable: false, value: refuse });
+  }
   setter(Node.prototype, ['textContent', 'nodeValue']);
   setter(Element.prototype, ['innerHTML']);
   setter(HTMLElement.prototype, ['innerText', 'outerText']);
