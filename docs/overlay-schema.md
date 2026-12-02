@@ -59,7 +59,7 @@ deterministic primitives.
 | Field | Required | Description |
 |-------|:--------:|-------------|
 | `how` | yes | `"native"` |
-| `act` | yes | One of: `goto \| fill \| tapRole \| tapText \| wait \| capture` |
+| `act` | yes | One of: `goto \| fill \| tapRole \| tapText \| wait \| capture \| look` |
 | `args` | yes | Act-specific argument map (see below) |
 | `setup` | no | Ordered list of native primitives run *before* the action |
 | `truth` | no | Authoritative truth-signal for step verification (see below) |
@@ -74,6 +74,7 @@ deterministic primitives.
 | `tapText` | `{ "text": string }` | Tap element whose visible text matches |
 | `wait` | `{ "ms"?: number, "selector"?: string }` | Wait for duration (ms) or for selector to appear |
 | `capture` | `{ "name": string, "width"?: number, "height"?: number, "viewport"?: boolean }` | Save a full-page PNG under `--captures`; the step passes only when the file is written. With `"viewport": true` the PNG is the visible viewport only and the viewport size is left unchanged (not combinable with `width` or `height`) |
+| `look` | `{ "name": string, "stops": number[], "rubric"?: string, "persona"?: string, "view"?: string, "page_state"?: string, "asks"?: number }` | For each scroll stop, scroll, settle and save one PNG of the visible viewport as `<--captures>/<name>/<index>.png`; the viewport size is never changed. With `rubric` and `persona` also judge each image. The step passes only when every image is written; a judge result never changes it. See "The look act" below |
 
 For native `fill`, a value written as `{{waitFile:/absolute/path}}` waits for
 that file to contain non-empty text, trims it, and fills the field. The wait is
@@ -82,7 +83,43 @@ bounded by `SIMMAN_WAITFILE_TIMEOUT_MS` (default 60 seconds).
 In a scenario file the viewport option is written beside the name:
 `do: { capture: home, viewport: true }`. Without it a capture is full-page, as before.
 
-### Run options: `--report`, `--build-id`, `--skip-verify`
+### The look act: scroll stops, file names, the optional judge
+
+```yaml
+- action: Look at the orders table
+  expected: The table is stored at the top, the middle and the bottom
+  do: { look: orders, stops: [0, 0.5, 1] }
+```
+
+- **Scroll stops.** `stops` is a list of 1 to 20 numbers from 0 to 1. For a stop `f` the
+  document's scrolling element is scrolled to `f × (scrollHeight − clientHeight)`: 0 is the
+  top, 1 the bottom, 0.5 halfway. The page then settles (as before a capture), the same stop is
+  applied again with the settled heights, and one PNG of the visible viewport is taken. A page
+  that scrolls inside its own container does not move: the stop is a position of the document.
+- **File names.** A stop is named by its index in the list, never by its value:
+  `stops: [0, 0.5, 1]` stores `<--captures>/<name>/0.png`, `1.png` and `2.png`. The folder is
+  created (mode 0700) when missing; each file is created with mode 0600 and must not exist yet,
+  so an image is never overwritten and a symbolic link is never followed.
+- **Viewport.** The viewport size is never set; every image is the device's viewport (from
+  `--device`). If the size after the step differs from the size before it, the step fails.
+- **Judging (optional).** With `rubric` and `persona` (file paths; a relative path is read from
+  the scenario file's folder), `view` and `page_state` (ids), each stored image is judged as
+  `simman judge` judges it (`docs/judge.md`), with `asks` asks (default 5) and the context
+  `{ "scroll_stop": <index> }`, plus `"condition": "light" | "dark"` when `--color-scheme` is
+  given. Each report is written beside its image as `<index>.judge.json` (mode 0600), and the
+  image path it names is `<name>/<index>.png`. `rubric` and `persona` come together or not at
+  all; `view`, `page_state` and `asks` need them. Both files are read and checked before the
+  browser starts, and the run then needs the `judge` role's key; a look that only stores needs
+  no key (with `--skip-verify` and no `vision` step, the run makes no provider call).
+- **The result.** A look step passes when every image was written. Scores, unscored cells, a
+  judge error or a rubric that does not select any criterion are recorded in the step's `look`
+  entry on stdout (`images`, and `judge[]` with `{ stop, report, cells, scored }` or
+  `{ stop, report: null, error }`) and never change the step's result, `flowPassed` or the exit
+  code. A look is never sent to the vision verifier. Each provider call of the judge is counted
+  in the run report's `usage`.
+- A look is a step's act only; it is refused as a `setup` primitive.
+
+### Run options: `--report`, `--build-id`, `--skip-verify`, `--color-scheme`
 
 `simman run <scenario> --report <file>` also writes a run report to `<file>` (JSON) and
 each step's viewport-sized screenshot to `<file>.steps/NN.png` (`NN` is the zero-based step
@@ -123,6 +160,10 @@ and is cut to 2,048 characters.
 truth signal, decides it), and a `vision` step is still verified. A scenario with no
 `vision` step then needs no API key. It is a command-line flag only; a config or scenario
 file cannot turn it on.
+
+`--color-scheme light|dark` creates the browser context with that colour scheme, so the page's
+`prefers-color-scheme` media queries match it. Any other value exits 2 with an error naming the
+flag. Without the flag nothing is set, as before. It is a command-line flag only.
 
 ### `how: "vision"`
 

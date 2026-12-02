@@ -148,6 +148,12 @@ still verified), so a scenario with no `vision` step runs with no API key, for e
 one that only navigates and captures. A capture step takes `viewport: true` for an
 image of the visible viewport instead of the full page.
 
+A `look` step stores the visible viewport at several scroll positions:
+`do: { look: orders, stops: [0, 0.5, 1] }` writes `orders/0.png`, `1.png` and `2.png` under
+`--captures` (the top, the middle and the bottom of the page), without changing the viewport
+size. Given a rubric and a persona it also judges each image (see below); a score never
+changes the run's result. `--color-scheme light|dark` runs the browser in that colour scheme.
+
 SimMan launches its browser with the environment minus every provider key variable
 (and any other variable whose name ends in `_API_KEY`). If you pass in a page from a
 browser you launched, launch it the same way: `browserEnv()` in

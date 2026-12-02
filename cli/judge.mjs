@@ -11,7 +11,7 @@
  * stderr or the file has every piece of a key replaced.
  */
 import { parseArgs } from 'node:util';
-import { closeSync, constants, fchmodSync, fstatSync, openSync, readSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, openSync, readlinkSync, readSync, realpathSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import {
   DEFAULT_ASKS, IMAGE_ROLES, JudgeError, MAX_ASKS, judgeImages, loadPersonaFile, loadRubricFile,
@@ -62,17 +62,21 @@ const code = (e) => (e && typeof e.code === 'string' ? ` (${e.code})` : '');
  * Read one image safely: under --image-root the path must be relative, hold no `..` and resolve (symlinks
  * followed) inside the root; the file is opened without following a final symlink and without blocking (a FIFO
  * or a device opens and is then refused), and only a regular file of at most IMAGE_MAX_BYTES is read.
+ * Under --image-root the file that was opened must also be the one that was checked: the check and the open are
+ * two steps, and a folder inside the root swapped for a symbolic link between them would redirect the open. So
+ * the descriptor's device and inode must equal those of the checked path, read before the open and again after
+ * it, and where the system shows a descriptor's own path (/proc/self/fd on Linux) that path must be inside the
+ * root.
  */
 export function readImage(path, root) {
   let at = path;
+  let checked = null;
+  let realRoot = null;
   if (root) {
     if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) throw new JudgeError(`image ${path}: under --image-root an image path is relative and stays inside the root`);
-    let realRoot;
     try { realRoot = realpathSync(root); } catch (e) { throw new JudgeError(`--image-root ${root} cannot be read${code(e)}`); }
     at = join(realRoot, path);
-    let real;
-    try { real = realpathSync(at); } catch (e) { throw new JudgeError(`cannot read image ${path}${code(e)}`); }
-    if (!real.startsWith(realRoot + sep)) throw new JudgeError(`image ${path} resolves outside --image-root`);
+    checked = insideRoot(at, realRoot, path);
   }
   let fd;
   try { fd = openSync(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch (e) {
@@ -80,6 +84,7 @@ export function readImage(path, root) {
   }
   try {
     const st = fstatSync(fd);
+    if (checked !== null) checkOpenedImage(fd, fstatSync(fd, { bigint: true }), checked, at, realRoot, path);
     if (!st.isFile()) throw new JudgeError(`image ${path} is not a regular file`);
     if (st.size > IMAGE_MAX_BYTES) throw new JudgeError(`image ${path} is larger than ${IMAGE_MAX_BYTES} bytes`);
     const buf = Buffer.alloc(st.size);
@@ -93,6 +98,27 @@ export function readImage(path, root) {
   } finally {
     closeSync(fd);
   }
+}
+
+/** The device and inode of `at` after resolving it, which must stay inside `realRoot`. */
+function insideRoot(at, realRoot, path) {
+  let real;
+  try { real = realpathSync(at); } catch (e) { throw new JudgeError(`cannot read image ${path}${code(e)}`); }
+  if (!real.startsWith(realRoot + sep)) throw new JudgeError(`image ${path} resolves outside --image-root`);
+  let st;
+  try { st = statSync(real, { bigint: true }); } catch (e) { throw new JudgeError(`cannot read image ${path}${code(e)}`); }
+  return { dev: st.dev, ino: st.ino };
+}
+
+/** The opened descriptor is the file that was checked inside the root (before the open and again now). Exported for tests. */
+export function checkOpenedImage(fd, held, checked, at, realRoot, path) {
+  const changed = () => new JudgeError(`image ${path} changed while it was being opened`);
+  if (held.dev !== checked.dev || held.ino !== checked.ino) throw changed();
+  let own = null;
+  try { own = readlinkSync(`/proc/self/fd/${fd}`); } catch { /* no /proc: the device and inode checks stand */ }
+  if (own !== null && !own.startsWith(realRoot + sep)) throw new JudgeError(`image ${path} resolves outside --image-root`);
+  const again = insideRoot(at, realRoot, path);
+  if (held.dev !== again.dev || held.ino !== again.ino) throw changed();
 }
 
 /** `role=path`, or a bare path (the subject). */

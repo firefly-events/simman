@@ -336,3 +336,44 @@ test('error message names scenario id and step index on step 2', () => {
   assert.match(err.message, /step 2/);
   assert.equal(err.stepIndex, 2);
 });
+
+// ── the look act (validation) ─────────────────────────────────────────────────
+
+const lookOverlay = (args, extra = {}) => ({ scenario: 'x', steps: [{ how: 'native', act: 'look', args, ...extra }] });
+
+test('the validator accepts a storing look and a judging look', () => {
+  assert.doesNotThrow(() => validateBindings(lookOverlay({ name: 'orders', stops: [0, 0.5, 1] }), 'x'));
+  assert.doesNotThrow(() => validateBindings(lookOverlay({ name: 'orders', stops: [1], rubric: '/r.yaml', persona: '/p.yaml', view: 'orders', page_state: 'loaded', asks: 5 }), 'x'));
+});
+
+test('the validator rejects malformed look args', () => {
+  const bad = [
+    {},
+    { name: 'orders' },
+    { name: 'orders', stops: [] },
+    { name: 'orders', stops: [2] },
+    { name: 'orders', stops: [Number.NaN] },
+    { name: 'orders', stops: ['0'] },
+    { name: 'orders', stops: Array.from({ length: 21 }, () => 1) },
+    { name: '../orders', stops: [0] },
+    { name: 'orders', stops: [0], rubric: '/r.yaml' },
+    { name: 'orders', stops: [0], persona: '/p.yaml' },
+    { name: 'orders', stops: [0], rubric: '/r.yaml', persona: '/p.yaml' },
+    { name: 'orders', stops: [0], rubric: '/r.yaml', persona: '/p.yaml', view: 'orders', page_state: 'loaded', asks: 21 },
+    { name: 'orders', stops: [0], view: 'orders' },
+    { name: 'orders', stops: [0], width: 500 },
+  ];
+  for (const args of bad) {
+    const err = assertThrows(() => validateBindings(lookOverlay(args), 'x'));
+    assert.equal(err.code, 'VALIDATION_ERROR', JSON.stringify(args));
+    assert.match(err.message, /look /, JSON.stringify(args));
+    assert.equal(err.stepIndex, 0);
+  }
+});
+
+test('a look is refused as a setup primitive', () => {
+  const overlay = { scenario: 'x', steps: [{ how: 'native', act: 'wait', args: { ms: 1 }, setup: [{ act: 'look', args: { name: 'orders', stops: [0] } }] }] };
+  const err = assertThrows(() => validateBindings(overlay, 'x'));
+  assert.equal(err.code, 'VALIDATION_ERROR');
+  assert.match(err.message, /not a setup primitive/);
+});

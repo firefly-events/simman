@@ -37,13 +37,31 @@
  *            (+ viewport: true) → a PNG of the visible viewport only; the
  *            viewport size is left unchanged, so it cannot be combined with
  *            width or height.
+ *   look:    "<name>" + stops: [<f>, ...]               → native look: for each
+ *            stop f (a number from 0 to 1) the page is scrolled to
+ *            f × (scrollHeight − clientHeight), settles, and one PNG of the
+ *            visible viewport is stored at <--captures dir>/<name>/<i>.png,
+ *            i being the stop's index in the list (0, 1, 2 for [0, 0.5, 1]).
+ *            The viewport size is never changed. The step passes when every
+ *            image is written.
+ *            (+ rubric: <file>, persona: <file>, view: <id>, page_state: <id>,
+ *            asks?: <n>) → also judge each image (engine/judge.mjs) and write
+ *            <i>.judge.json beside it. A judge result never changes the step's
+ *            result. rubric and persona come together or not at all; a
+ *            relative path is read from the scenario file's folder.
  */
 import { readFileSync } from 'node:fs';
+import { dirname, isAbsolute, resolve as resolvePath } from 'node:path';
 import yaml from 'js-yaml';
 import { validateBindings, validateTruth } from './bindings.mjs';
 
-const ACT_KEYS = ['fill', 'tapRole', 'tapText', 'goto', 'wait', 'vision', 'capture'];
+const ACT_KEYS = ['fill', 'tapRole', 'tapText', 'goto', 'wait', 'vision', 'capture', 'look'];
 const CAPTURE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+/** The most scroll stops one look may list. */
+export const MAX_LOOK_STOPS = 20;
+/** The most asks per image a judging look may set (as `simman judge --asks`). */
+const MAX_LOOK_ASKS = 20;
+const LOOK_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const viewportSide = (value) => Number.isInteger(value) && value >= 200 && value <= 4000;
 
 function err(msg, source) {
@@ -109,6 +127,8 @@ function compileStep(step, i, source) {
       if (step.do.viewport) args.viewport = true;
     }
     ov = { how: 'native', act: 'capture', args };
+  } else if (act === 'look') {
+    ov = { how: 'native', act: 'look', args: compileLook(step.do, at, source) };
   } else { // vision
     if (typeof v !== 'string' || !v.trim()) throw err(`${at}: vision needs a description string`, source);
     ov = { how: 'vision', target: v };
@@ -123,6 +143,39 @@ function compileStep(step, i, source) {
   }
 
   return { scn: { action: step.action, expected: step.expected }, ov };
+}
+
+/** The args of a look act: its name, its stops and, for a judging look, the judge inputs. */
+function compileLook(d, at, source) {
+  if (typeof d.look !== 'string' || !CAPTURE_NAME.test(d.look)) throw err(`${at}: look needs a name matching ${CAPTURE_NAME}`, source);
+  if (!Array.isArray(d.stops) || d.stops.length === 0) throw err(`${at}: look needs "stops", a non-empty list of numbers from 0 to 1`, source);
+  if (d.stops.length > MAX_LOOK_STOPS) throw err(`${at}: look takes at most ${MAX_LOOK_STOPS} stops`, source);
+  for (const f of d.stops) {
+    if (typeof f !== 'number' || !Number.isFinite(f) || f < 0 || f > 1) throw err(`${at}: each look stop must be a number from 0 to 1`, source);
+  }
+  const args = { name: d.look, stops: [...d.stops] };
+  const hasRubric = d.rubric !== undefined;
+  const hasPersona = d.persona !== undefined;
+  if (hasRubric !== hasPersona) throw err(`${at}: a judging look takes both rubric and persona, or neither`, source);
+  if (!hasRubric) {
+    for (const k of ['view', 'page_state', 'asks']) {
+      if (d[k] !== undefined) throw err(`${at}: look ${k} is only for a judging look (with rubric and persona)`, source);
+    }
+    return args;
+  }
+  for (const k of ['rubric', 'persona']) {
+    if (typeof d[k] !== 'string' || !d[k].trim()) throw err(`${at}: look ${k} must be a file path`, source);
+    args[k] = d[k];
+  }
+  for (const k of ['view', 'page_state']) {
+    if (typeof d[k] !== 'string' || !LOOK_ID.test(d[k])) throw err(`${at}: a judging look needs ${k} (lower-case letters, digits and hyphens)`, source);
+    args[k] = d[k];
+  }
+  if (d.asks !== undefined) {
+    if (!Number.isInteger(d.asks) || d.asks < 1 || d.asks > MAX_LOOK_ASKS) throw err(`${at}: look asks must be a whole number from 1 to ${MAX_LOOK_ASKS}`, source);
+    args.asks = d.asks;
+  }
+  return args;
 }
 
 /**
@@ -168,5 +221,14 @@ export function loadScenario(path) {
   let text;
   try { text = readFileSync(path, 'utf8'); }
   catch (e) { throw err(`cannot read scenario file — ${e.message}`, path); }
-  return parseScenario(text, path);
+  const loaded = parseScenario(text, path);
+  // A judging look's rubric and persona: a relative path is read from the scenario file's folder.
+  const dir = dirname(resolvePath(path));
+  for (const step of loaded.overlay.steps) {
+    if (step.act !== 'look') continue;
+    for (const k of ['rubric', 'persona']) {
+      if (typeof step.args[k] === 'string' && !isAbsolute(step.args[k])) step.args[k] = resolvePath(dir, step.args[k]);
+    }
+  }
+  return loaded;
 }

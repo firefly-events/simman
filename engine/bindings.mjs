@@ -24,9 +24,12 @@
  *     { how: "vision", target: string, setup?: Primitive[], truth?: TruthSignal }
  *
  *   Primitive: { act: Act, args: object }
- *   Act: "goto" | "fill" | "tapRole" | "tapText" | "wait" | "capture"
+ *   Act: "goto" | "fill" | "tapRole" | "tapText" | "wait" | "capture" | "look"
  *     (capture args: { name, width?, height?, viewport? } — a PNG into opts.capturesDir: full-page,
  *      or the visible viewport only with viewport: true)
+ *     (look args: { name, stops: number[] (0 to 1), rubric?, persona?, view?, page_state?, asks? } — one
+ *      viewport PNG per scroll stop into opts.capturesDir/<name>/<index>.png; rubric and persona together
+ *      also judge each image. A look is a step's act only, never a setup primitive.)
  *   TruthSignal (object form — preferred):
  *     { kind: "network",         match: string, method?: string }
  *     { kind: "element_enabled", selector?: string, role?: string, name?: string }
@@ -44,7 +47,12 @@ export const KNOWN_TRUTH_SIGNALS = new Set(['cta_enabled', 'posted']);
 
 export const KNOWN_TRUTH_KINDS = new Set(['network', 'element_enabled']);
 
-export const KNOWN_ACT_VALUES = new Set(['goto', 'fill', 'tapRole', 'tapText', 'wait', 'capture']);
+export const KNOWN_ACT_VALUES = new Set(['goto', 'fill', 'tapRole', 'tapText', 'wait', 'capture', 'look']);
+
+/** The most scroll stops a look may list, and the most asks per image a judging look may set. */
+const LOOK_MAX_STOPS = 20;
+const LOOK_MAX_ASKS = 20;
+const LOOK_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 const VALID_HOW = new Set(['native', 'vision']);
 
@@ -276,6 +284,32 @@ function validateNativeStep(step, scenarioId, index, loc) {
       throw makeError('VALIDATION_ERROR', `${loc}: tapRole "name" must be a non-empty string when present`, scenarioId, index);
     }
   }
+
+  if (step.act === 'look') {
+    const problem = lookArgsProblem(step.args);
+    if (problem) throw makeError('VALIDATION_ERROR', `${loc}: look ${problem}`, scenarioId, index);
+  }
+}
+
+/** Why a look's args are not valid, or null. Exported for the runner, which checks again before it acts. */
+export function lookArgsProblem(args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return 'needs args';
+  const known = ['name', 'stops', 'rubric', 'persona', 'view', 'page_state', 'asks'];
+  for (const k of Object.keys(args)) if (!known.includes(k)) return `takes no "${k.slice(0, 40)}"`;
+  if (typeof args.name !== 'string' || !LOOK_NAME_RE.test(args.name)) return 'needs a "name" (lower-case letters, digits and hyphens)';
+  if (!Array.isArray(args.stops) || args.stops.length === 0 || args.stops.length > LOOK_MAX_STOPS) {
+    return `needs "stops", a list of 1 to ${LOOK_MAX_STOPS} numbers from 0 to 1`;
+  }
+  if (!args.stops.every((f) => typeof f === 'number' && Number.isFinite(f) && f >= 0 && f <= 1)) return 'stops must be numbers from 0 to 1';
+  const judging = args.rubric !== undefined || args.persona !== undefined;
+  if (!judging) {
+    for (const k of ['view', 'page_state', 'asks']) if (args[k] !== undefined) return `"${k}" is only for a judging look (with rubric and persona)`;
+    return null;
+  }
+  for (const k of ['rubric', 'persona']) if (typeof args[k] !== 'string' || !args[k].trim()) return 'judges with both "rubric" and "persona" (file paths), or neither';
+  for (const k of ['view', 'page_state']) if (typeof args[k] !== 'string' || !LOOK_NAME_RE.test(args[k])) return `that judges needs "${k}" (lower-case letters, digits and hyphens)`;
+  if (args.asks !== undefined && (!Number.isInteger(args.asks) || args.asks < 1 || args.asks > LOOK_MAX_ASKS)) return `asks must be a whole number from 1 to ${LOOK_MAX_ASKS}`;
+  return null;
 }
 
 function validateVisionStep(step, scenarioId, index, loc) {
@@ -319,6 +353,11 @@ function validateSetup(setup, scenarioId, index, loc) {
         scenarioId,
         index,
       );
+    }
+
+    // A look stores (and may judge) images that only a step's report records: never a setup primitive.
+    if (prim.act === 'look') {
+      throw makeError('VALIDATION_ERROR', `${primLoc}: a look is a step's act, not a setup primitive`, scenarioId, index);
     }
 
     if (!prim.args || typeof prim.args !== 'object' || Array.isArray(prim.args)) {

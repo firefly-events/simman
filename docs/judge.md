@@ -19,7 +19,7 @@ simman judge <image>... --rubric <file> --persona <file> --view <id> --page-stat
 | `--asks` | How many times the model is asked (default 5, 1 to 20). |
 | `--report` | Also write the report to this file. It is created (mode 0600, and it must not exist) before the first provider call, so a path that cannot be written fails before any spend, and it is removed if the run ends without a report. The report is always printed on stdout. |
 | `--session` | A session name the report carries (default `null`). |
-| `--image-root` | Read image paths relative to this folder; the report keeps the paths as given. A path must be relative, hold no `..`, and resolve (symbolic links followed) inside the folder. |
+| `--image-root` | Read image paths relative to this folder; the report keeps the paths as given. A path must be relative, hold no `..`, and resolve (symbolic links followed) inside the folder; the file opened must be the file checked (same device and inode before and after the open). |
 | `--config`, `--provider`, `--local` | As for `simman run`. The `judge` role of the config names the provider, model and request settings (`temperature`, `thinking`, `maxTokens`). |
 
 Exit codes: `0` the report was written; `1` the report was written, but no ask got a valid reply; `2` an error

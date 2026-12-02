@@ -5,6 +5,7 @@
  *   simman run <file.yaml> [--local] [--provider <p>] [--base-url <url>]
  *                          [--no-headless] [--json] [--captures <dir>]
  *                          [--report <file>] [--build-id <id>] [--skip-verify]
+ *                          [--color-scheme light|dark]
  *
  * Loads a scenario file (Slice 1), resolves a vision provider, runs it through the
  * engine, prints a report, and exits 0 (pass) / 1 (fail) / 2 (error). `simman plan`
@@ -15,6 +16,8 @@ import { chmodSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve as resolvePath } from 'node:path';
 import { loadScenario } from '../engine/scenario.mjs';
 import { runActualFlow } from '../engine/flow-runner.mjs';
+import { parseColorScheme } from '../engine/browser-context.mjs';
+import { JudgeError, loadPersonaFile, loadRubricFile } from '../engine/judge.mjs';
 import { buildRunReport, renderReport } from './report.mjs';
 import { doctor } from './doctor.mjs';
 import { resolveProviders, missingKeyRoles } from './config.mjs';
@@ -54,6 +57,8 @@ Options:
   --build-id <id>       (run) the build id the run report names as simman_sha
   --skip-verify         (run) native steps make no vision verify call (vision
                         steps still do); with no vision step no key is needed
+  --color-scheme <light|dark>  (run) the browser emulates this colour scheme
+                        (prefers-color-scheme); without it nothing is set
   --fix                (doctor) auto-install missing playwright browsers
   --out <dir>           (synthesize) directory for the saved scenario (default: scenarios/)
   --no-run              (synthesize) save the approved plan without executing it
@@ -99,6 +104,7 @@ export async function run(argv, io = {}) {
         report: { type: 'string' },
         'build-id': { type: 'string' },
         'skip-verify': { type: 'boolean', default: false },
+        'color-scheme': { type: 'string' },
         fix: { type: 'boolean', default: false },
         out: { type: 'string' },
         'no-run': { type: 'boolean', default: false },
@@ -120,6 +126,9 @@ export async function run(argv, io = {}) {
   if (values.provider && !['google', 'gemini', 'openai', 'anthropic', 'mlx', 'local'].includes(values.provider)) {
     errLog(`--provider must be one of google | openai | anthropic | mlx; got "${values.provider}"`); return 2;
   }
+  let colorScheme;
+  try { colorScheme = parseColorScheme(values['color-scheme']); }
+  catch (e) { errLog(`error: ${e.message}`); return 2; }
 
   if (values.help || !cmd) { log(USAGE); return values.help ? 0 : 2; }
   if (cmd === 'doctor') return doctor({ local: values.local, fix: values.fix }, { log });
@@ -148,6 +157,26 @@ export async function run(argv, io = {}) {
     const missing = missingKeyRoles(providers, ['grounding', 'verify']);
     if (missing.length) {
       errLog(`error: missing API key for hosted role(s): ${missing.join(', ')}. Set GEMINI_API_KEY (or GOOGLE_API_KEY), or run with --local.`);
+      return 2;
+    }
+  }
+  // A look with a rubric and a persona judges its images: only then is the judge role's key needed. Its rubric
+  // and persona are read and checked now, so a bad file fails before the browser starts and before any call.
+  const judgingLooks = (loaded.overlay.steps || []).filter((s) => s?.act === 'look' && s.args?.rubric !== undefined);
+  let judgeFiles;
+  if (judgingLooks.length > 0) {
+    if (missingKeyRoles(providers, ['judge']).length) {
+      errLog(`error: missing API key for the judge role (${providers.judge.provider}), which a look step with a rubric and a persona needs. Set its key variable, or run with --local.`);
+      return 2;
+    }
+    judgeFiles = { rubric: new Map(), persona: new Map() };
+    try {
+      for (const s of judgingLooks) {
+        if (!judgeFiles.rubric.has(s.args.rubric)) judgeFiles.rubric.set(s.args.rubric, loadRubricFile(s.args.rubric));
+        if (!judgeFiles.persona.has(s.args.persona)) judgeFiles.persona.set(s.args.persona, loadPersonaFile(s.args.persona));
+      }
+    } catch (e) {
+      errLog(`error: ${e instanceof JudgeError ? e.message : 'a look step\'s rubric or persona cannot be read'}`);
       return 2;
     }
   }
@@ -224,6 +253,9 @@ export async function run(argv, io = {}) {
       ...(values.captures ? { capturesDir: resolvePath(values.captures) } : {}),
       ...(skipVerify ? { skipVerify: true } : {}),
       ...(reportFile ? { evidence: sink } : {}),
+      ...(colorScheme ? { colorScheme } : {}),
+      ...(judgeFiles ? { judge: providers.judge, judgeFiles } : {}),
+      ...(buildId !== undefined ? { buildId } : {}),
     });
   } catch (e) {
     errLog(`error: run failed — ${e.message}`);
