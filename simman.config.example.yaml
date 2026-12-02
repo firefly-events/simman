@@ -1,9 +1,21 @@
 # SimMan provider config — copy to simman.config.yaml and edit.
 # Precedence: CLI flags > this file > built-in defaults. API keys come from the
-# environment only (GEMINI_API_KEY / GOOGLE_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY),
-# never from this file.
+# environment only (GEMINI_API_KEY / GOOGLE_API_KEY / GOOGLE_GENERATIVE_AI_API_KEY /
+# OPENAI_API_KEY / ANTHROPIC_API_KEY), never from this file.
 #
-# Zero-config default (no file): every role uses hosted gemini-2.5-flash.
+# Zero-config default (no file): every role uses hosted gemini-2.5-flash. With
+# --provider openai or --provider anthropic, every role uses that provider's own
+# default model (gpt-4o, claude-sonnet-4-6); set `model:` on a role to choose another.
+#
+# Hosted providers (google, openai, anthropic) use their fixed host: do not give
+# them an `endpoint` (that is rejected). `endpoint` is for local servers only.
+#
+# Per-role request settings (optional; an unset one is not sent at all):
+#   maxTokens:   output-token limit, 1 to 131072 (default 2048)
+#   temperature: 0 to 2, or 0 to 1 for anthropic (set 0 for repeatable grounding and verify answers)
+#   thinking:    google: a token budget or minimal|low|medium|high;
+#                anthropic: 0 (off) or a budget from 1024 to below maxTokens;
+#                openai: minimal|low|medium|high
 #
 # RECOMMENDED "best accuracy" hybrid (Slice 0): grounding/verify on a local Qwen-VL
 # (pixel-exact), synthesis on a hosted frontier model. Uncomment to use:
@@ -18,10 +30,13 @@ grounding:
 
 verify:
   provider: mlx                       # local verify (advisory; truth-signals are authoritative)
+  temperature: 0                      # repeatable answers; omit to use the server's default
 
 synth:
   provider: google                    # hosted frontier reasoner for goal -> plan
   model: gemini-2.5-flash
+  # temperature: 0
+  # thinking: 0                       # a token budget (0 = off) or minimal|low|medium|high
 
 # coords convention is inferred per grounding provider (mlx -> px, gemini -> norm);
 # uncomment to force one:

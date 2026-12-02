@@ -7,36 +7,50 @@
  *   2. config file      (simman.config.{yaml,json} | .simmanrc.{yaml,json}, or --config)
  *   3. built-in defaults (hosted-default posture)
  *
- * Per-role config: { provider, model, endpoint?, apiKey?, coords?, thinkingBudget?, maxTokens? }.
- * API keys come from the environment only (never the config file).
+ * Per-role config: { provider, model, endpoint?, apiKey?, coords?, thinkingBudget?, maxTokens?,
+ * temperature?, thinking? }. API keys come from the environment only (never the config file).
+ * Each hosted provider gets its own default model (engine/providers.mjs HOSTED_DEFAULT_MODELS)
+ * and its fixed host: a hosted provider given an `endpoint` is rejected. `temperature` and
+ * `thinking` are read per role and are absent from the role's config when unset.
  *
  * Coordinate convention is PER GROUNDING PROVIDER (Slice 0 finding): local Qwen-VL
  * returns pixel coords, gemini returns normalized 0-1000. `coords` therefore defaults
  * to the grounding provider's convention unless explicitly overridden.
  *
  * Recommended hybrid (best accuracy): grounding/verify local Qwen-VL + synth hosted.
- * Default (zero-config): everything hosted gemini.
+ * Default (zero-config): everything hosted gemini; with --provider, every role uses that
+ * provider's own default model.
  */
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
 import { parseDevice, validateStorageState } from '../engine/browser-context.mjs';
+import { HOSTED_DEFAULT_MODELS, DEFAULT_MAX_TOKENS } from '../engine/providers.mjs';
 
-const HOSTED_MODEL = 'gemini-2.5-flash';
 const LOCAL_ENDPOINT = 'http://127.0.0.1:8089/v1/chat/completions';
 const LOCAL_MODEL = 'mlx-community/Qwen2.5-VL-7B-Instruct-4bit';
 const ROLES = ['grounding', 'verify', 'synth'];
 
-const KEY_ENVS = {
-  google: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'],
-  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'],
-  openai: ['OPENAI_API_KEY'],
-  anthropic: ['ANTHROPIC_API_KEY'],
-};
+/** Key variables per hosted provider, in lookup order. The doctor reports them by name. */
+export const KEY_ENVS = Object.freeze({
+  google: Object.freeze(['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY']),
+  gemini: Object.freeze(['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY']),
+  openai: Object.freeze(['OPENAI_API_KEY']),
+  anthropic: Object.freeze(['ANTHROPIC_API_KEY']),
+});
+
+/** Thinking levels a role may name (Google `thinkingLevel`, OpenAI `reasoning_effort`). */
+export const THINKING_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high']);
+
+/** Upper bound of a role's `maxTokens` and of a `thinking` token budget. */
+export const MAX_TOKENS_LIMIT = 131072;
+/** Anthropic's smallest thinking budget. */
+const ANTHROPIC_MIN_THINKING = 1024;
 
 const CONFIG_NAMES = ['simman.config.yaml', 'simman.config.yml', 'simman.config.json', '.simmanrc.yaml', '.simmanrc.json'];
 
 function isLocal(p) { return p === 'mlx' || p === 'local'; }
+function isHosted(p) { return Object.hasOwn(KEY_ENVS, p); }
 function providerCoords(p) { return isLocal(p) ? 'px' : 'norm'; }
 function keyFor(provider, env) { for (const k of (KEY_ENVS[provider] || [])) if (env[k]) return env[k]; return undefined; }
 
@@ -56,6 +70,46 @@ export function loadConfigFile(explicit, cwd = process.cwd()) {
 
 function cfgErr(msg) { const e = new Error(msg); e.code = 'CONFIG_INVALID'; return e; }
 
+/** A role's `maxTokens`: a whole number from 1 to MAX_TOKENS_LIMIT, or undefined when unset. */
+function readMaxTokens(value, role) {
+  if (value === undefined || value === null) return undefined;
+  if (!Number.isInteger(value) || value < 1 || value > MAX_TOKENS_LIMIT) {
+    throw cfgErr(`${role}.maxTokens must be a whole number from 1 to ${MAX_TOKENS_LIMIT}`);
+  }
+  return value;
+}
+
+/** A role's `temperature`, in its provider's range (anthropic 0 to 1, others 0 to 2), or undefined when unset. */
+function readTemperature(value, role, provider) {
+  if (value === undefined || value === null) return undefined;
+  const max = provider === 'anthropic' ? 1 : 2;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) {
+    throw cfgErr(`${role}.temperature${provider === 'anthropic' ? ' for anthropic' : ''} must be a number from 0 to ${max}`);
+  }
+  return value;
+}
+
+/**
+ * A role's `thinking`, checked against its provider: a token budget (a whole number from 0 = off to
+ * MAX_TOKENS_LIMIT) for google and anthropic, or a level (minimal | low | medium | high) for google and
+ * openai. An Anthropic budget other than 0 is at least 1024 and below the role's output-token limit.
+ * Undefined when unset. Local providers take no thinking setting.
+ */
+function readThinking(value, role, provider, maxTokens) {
+  if (value === undefined || value === null) return undefined;
+  const budget = Number.isInteger(value) && value >= 0 && value <= MAX_TOKENS_LIMIT;
+  const level = typeof value === 'string' && THINKING_LEVELS.includes(value);
+  if (!budget && !level) throw cfgErr(`${role}.thinking must be a token budget (a whole number from 0 = off to ${MAX_TOKENS_LIMIT}) or one of ${THINKING_LEVELS.join(' | ')}`);
+  if (provider === 'anthropic') {
+    if (!budget) throw cfgErr(`${role}.thinking for anthropic is a token budget (a whole number, 0 = off)`);
+    if (value !== 0 && (value < ANTHROPIC_MIN_THINKING || value >= maxTokens)) {
+      throw cfgErr(`${role}.thinking for anthropic is 0 or a budget from ${ANTHROPIC_MIN_THINKING} to below the role's maxTokens (${maxTokens})`);
+    }
+  }
+  if (provider === 'openai' && !level) throw cfgErr(`${role}.thinking for openai is one of ${THINKING_LEVELS.join(' | ')}`);
+  return value;
+}
+
 /**
  * Resolve provider config for all roles.
  * @param {{flags?:object, env?:object, cwd?:string}} [o]
@@ -65,6 +119,11 @@ function cfgErr(msg) { const e = new Error(msg); e.code = 'CONFIG_INVALID'; retu
 export function resolveProviders({ flags = {}, env = process.env, cwd = process.cwd() } = {}) {
   const { path: configPath, data } = loadConfigFile(flags.config, cwd);
   const forceLocal = !!flags.local;
+  // A hosted provider's host is fixed: an endpoint beside one is a config error, not a redirect.
+  const topProvider = forceLocal ? 'mlx' : (flags.provider || data.provider || 'google');
+  if (!forceLocal && data.endpoint != null && isHosted(data.provider)) {
+    throw cfgErr(`config: a hosted provider (${data.provider}) takes no endpoint; its host is fixed`);
+  }
 
   const build = (role) => {
     const fileRole = data[role] || {};
@@ -74,15 +133,31 @@ export function resolveProviders({ flags = {}, env = process.env, cwd = process.
       cfg.endpoint = fileRole.endpoint || data.endpoint || LOCAL_ENDPOINT;
       cfg.model = fileRole.model || LOCAL_MODEL;
     } else {
-      cfg.model = fileRole.model || HOSTED_MODEL;
+      if (fileRole.endpoint != null && isHosted(provider)) {
+        throw cfgErr(`${role}: a hosted provider (${provider}) takes no endpoint; its host is fixed`);
+      }
+      cfg.model = fileRole.model || HOSTED_DEFAULT_MODELS[provider] || HOSTED_DEFAULT_MODELS.google;
       cfg.apiKey = keyFor(provider, env);
       if (provider === 'google' || provider === 'gemini') { cfg.thinkingBudget = 0; cfg.maxTokens = 2048; }
     }
+    const maxTokens = readMaxTokens(fileRole.maxTokens, role);
+    if (maxTokens !== undefined) cfg.maxTokens = maxTokens;
+    if (!isLocal(provider)) {
+      const thinking = readThinking(fileRole.thinking, role, provider, cfg.maxTokens ?? DEFAULT_MAX_TOKENS);
+      if (thinking !== undefined) cfg.thinking = thinking;
+    }
+    const temperature = readTemperature(fileRole.temperature, role, provider);
+    if (temperature !== undefined) cfg.temperature = temperature;
     return cfg;
   };
 
   const out = {};
   for (const r of ROLES) out[r] = build(r);
+  // A top-level endpoint serves local roles only: with every role on a hosted provider (the
+  // default, --provider or the file's provider) it would be dead config beside a fixed host.
+  if (data.endpoint != null && isHosted(topProvider) && !ROLES.some((r) => isLocal(out[r].provider))) {
+    throw cfgErr(`config: a hosted provider (${topProvider}) takes no endpoint; its host is fixed`);
+  }
   out.coords = flags.coords || data.coords || providerCoords(out.grounding.provider);
   out.configPath = configPath;
   out.browser = resolveBrowserOptions({ flags, data, env, cwd });
