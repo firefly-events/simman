@@ -1068,6 +1068,83 @@ test('control: without an origin allowlist the element-child and doctype pages d
   for (const name of Object.keys(CHILD_ROUTES)) assert.ok(hits.includes(`GET /prefetch-${name}`), `${name} did not prefetch: ${JSON.stringify(hits)}`);
 });
 
+// The routes left after PR 4 (its review, finding 2): a script inserted as text/plain, made editable, retyped
+// to speculationrules after insertion, then changed by the editor (execCommand insertHTML), which inserts
+// nodes without calling any wrapped method. Each route retypes the script its own way; each prefetches its own
+// URL on B.
+const EDITABLE = `const s = document.createElement('script'); s.type = 'text/plain'; s.text = RULES; s.style.display = 'block'; s.contentEditable = 'true'; document.body.appendChild(s);`;
+const EDIT = `s.focus(); const r = document.createRange(); r.selectNodeContents(s); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r); document.execCommand('insertHTML', false, '<b>x</b>');`;
+const RETYPE_ROUTES = {
+  'retype-set-attribute': `s.setAttribute('type', 'speculationrules');`,
+  'retype-set-attribute-upper': `s.setAttribute('TYPE', 'SpeculationRules');`,
+  'retype-set-attribute-ns': `s.setAttributeNS(null, 'type', 'speculationrules');`,
+  'retype-set-attribute-node': `const at = document.createAttribute('type'); at.value = 'speculationrules'; s.setAttributeNode(at);`,
+  'retype-set-attribute-node-ns': `const at = document.createAttributeNS(null, 'type'); at.value = 'speculationrules'; s.setAttributeNodeNS(at);`,
+  'retype-type-setter': `s.type = 'speculationrules';`,
+  'retype-attr-value': `s.getAttributeNode('type').value = 'speculationrules';`,
+  'retype-attr-node-value': `s.getAttributeNode('type').nodeValue = 'speculationrules';`,
+  'retype-attr-text-content': `s.getAttributeNode('type').textContent = 'speculationrules';`,
+  'retype-named-node-map': `const at = document.createAttribute('type'); at.value = 'speculationrules'; s.attributes.setNamedItem(at);`,
+  'retype-named-node-map-ns': `const at = document.createAttribute('type'); at.value = 'speculationrules'; s.attributes.setNamedItemNS(at);`,
+  // PR 5 review: a value whose string form changes from one conversion to the next (FLIP(a, b) converts to a, then
+  // b), in both orders, so a guard that checks one conversion and stores another is caught either way; and an
+  // attribute map taken through another realm's getter.
+  'flip-value-plain-first': `s.setAttribute('type', FLIP('text/plain', 'speculationrules'));`,
+  'flip-value-rules-first': `s.setAttribute('type', FLIP('speculationrules', 'text/plain'));`,
+  'flip-name-other-first': `s.setAttribute(FLIP('data-x', 'type'), 'speculationrules');`,
+  'flip-name-type-first': `s.setAttribute(FLIP('type', 'data-x'), 'speculationrules');`,
+  'flip-ns-plain-first': `s.setAttributeNS(null, 'type', FLIP('text/plain', 'speculationrules'));`,
+  'flip-ns-rules-first': `s.setAttributeNS(null, 'type', FLIP('speculationrules', 'text/plain'));`,
+  'flip-type-setter-plain-first': `s.type = FLIP('text/plain', 'speculationrules');`,
+  'flip-type-setter-rules-first': `s.type = FLIP('speculationrules', 'text/plain');`,
+  'flip-attr-value-plain-first': `s.getAttributeNode('type').value = FLIP('text/plain', 'speculationrules');`,
+  'flip-attr-value-rules-first': `s.getAttributeNode('type').value = FLIP('speculationrules', 'text/plain');`,
+  'cross-realm-named-node-map': `const f = document.createElement('iframe'); document.body.appendChild(f); const get = Object.getOwnPropertyDescriptor(f.contentWindow.Element.prototype, 'attributes').get; const at = document.createAttribute('type'); at.value = 'speculationrules'; get.call(s).setNamedItem(at);`,
+};
+// In the SEC run FLIP(a, b) converts to a, then b, then b. In the control run it converts to speculationrules every
+// time, so the control shows each route (with a value object) is live without the allowlist.
+const FLIP = `const FLIP = (a, b) => { let n = 0; return { toString() { n++; return CONTROL ? ([a, b].includes('type') ? 'type' : 'speculationrules') : (n === 1 ? a : b); } }; };`;
+
+async function retypeRoutes(t, rules, control = false) {
+  let bOrigin = '';
+  const pages = {};
+  for (const [name, code] of Object.entries(RETYPE_ROUTES)) {
+    pages[`/${name}`] = (req, res) => {
+      const rulesText = JSON.stringify({ prefetch: [{ source: 'list', urls: [`${bOrigin}/prefetch-${name}`] }] });
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><head></head><body><p>x</p><script>const RULES = ${JSON.stringify(rulesText)}; const CONTROL = ${control}; ${FLIP} ${EDITABLE} ${code} ${EDIT} console.log('type: ' + s.getAttribute('type'));</script></body></html>`);
+    };
+  }
+  const { a, b } = await listenerPair(t, { a: pages });
+  bOrigin = b.origin;
+  const c = await confined(t, rules(a.origin));
+  if (!c) return null;
+  const types = [];
+  c.page.on('console', (m) => { if (m.text().startsWith('type: ')) types.push(m.text().slice(6)); });
+  for (const name of Object.keys(RETYPE_ROUTES)) {
+    await c.page.goto(`${a.origin}/${name}`);
+    await settle(1200);
+  }
+  // toggleAttribute cannot write the value; after it the script is re-checked.
+  const toggled = await c.page.evaluate(() => { const s = document.createElement('script'); s.type = 'text/plain'; document.body.appendChild(s); s.toggleAttribute('type'); s.toggleAttribute('type', true); return s.getAttribute('type'); });
+  await c.context.close();
+  return { hits: b.hits, types, toggled };
+}
+
+test('[SEC] --read-only --allow-origin: a script retyped to speculationrules (attribute, type, Attr and NamedNodeMap setters, values that convert differently each time, another realm\'s attribute map) is set back to text/plain, and an execCommand edit never prefetches an unlisted origin', async (t) => {
+  const r = await retypeRoutes(t, (a) => [READ_ONLY_RULE, allowOriginRule([a])]);
+  if (r === null) return;
+  assert.deepEqual(r.hits, [], 'a speculative request reached B');
+  assert.deepEqual(r.types, Object.keys(RETYPE_ROUTES).map(() => 'text/plain'));
+  assert.equal(r.toggled, '');
+});
+
+test('control: without an origin allowlist each retyped, edited script does prefetch from B (the routes are live)', async (t) => {
+  const r = await retypeRoutes(t, () => [READ_ONLY_RULE], true);
+  if (r === null) return;
+  for (const name of Object.keys(RETYPE_ROUTES)) assert.ok(r.hits.includes(`GET /prefetch-${name}`), `${name} did not prefetch: ${JSON.stringify(r.hits)}`);
+});
+
 test('runActualFlow: idleTimeoutMs bounds the network-idle wait on a page that never goes idle', async (t) => {
   const { a } = await listenerPair(t, { a: { '/': html(`<script>setInterval(() => fetch('/poll').catch(() => {}), 50);</script>`) } });
   try { await (await chromium.launch()).close(); } catch (error) { t.skip(`no browser: ${error.message}`); return; }

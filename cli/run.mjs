@@ -8,7 +8,7 @@
  *
  * Loads a scenario file (Slice 1), resolves a vision provider, runs it through the
  * engine, prints a report, and exits 0 (pass) / 1 (fail) / 2 (error). `simman plan`
- * and `simman doctor` are added in later slices.
+ * and `simman doctor` are added in later slices. `simman judge` (cli/judge.mjs) scores stored screenshots.
  */
 import { parseArgs } from 'node:util';
 import { chmodSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -25,6 +25,9 @@ Usage:
   simman run <scenario.yaml> [options]
   simman synthesize <url> "<goal>" [options]
   simman doctor [--local] [--fix]
+  simman judge <image>... --rubric <file> --persona <file> --view <id>
+               --page-state <key> --context <json> --build-id <sha>
+               [--asks <n>] [--report <file>]   (see: simman judge --help)
 
 Options:
   --local               use a local MLX vision model (default: hosted)
@@ -70,6 +73,9 @@ Exit codes: 0 pass · 1 fail · 2 error · 3 rejected at gate`;
 export async function run(argv, io = {}) {
   const log = io.log || console.log;
   const errLog = io.errLog || console.error;
+
+  // `judge` has its own flags, so it is handed its arguments before the shared parser.
+  if (argv[0] === 'judge') return (await import('./judge.mjs')).judgeCommand(argv.slice(1), io);
 
   let parsed;
   try {

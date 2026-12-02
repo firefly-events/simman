@@ -380,7 +380,13 @@ export async function installRedirectGuard(context, page, state) {
  * Text.splitText, and in the setters that give an element its content (textContent, innerHTML, outerHTML,
  * innerText, outerText, text, data, nodeValue): each wrapper first checks the node it changes and that node's
  * parent, then every node it inserts, so rules added to, or exposed in, a script already in the page (an empty
- * one, or one whose type was set after insertion, through a text or an element child) are inert too.
+ * one, or one whose type was set after insertion, through a text or an element child) are inert too. A write
+ * that sets a script's type to speculationrules is undone right after it: setAttribute, setAttributeNS,
+ * setAttributeNode(NS), toggleAttribute, NamedNodeMap setNamedItem(NS), the type setter and an Attr's value,
+ * nodeValue and textContent each read the stored attribute after the native write and set text/plain; any other
+ * write is undone at the next microtask (the observer's attribute records). That closes the routes that retype an
+ * unstarted script and then, in the same task, change it in a way no wrapper sees (the editor's execCommand
+ * insertHTML into a contenteditable script).
  * No Chromium switch turns speculation rules off: in Chromium 1248 (Playwright 1.64) every
  * --disable-features and --disable-blink-features name tried, and the "Preload pages" preference, still
  * prefetched, so this script is the only layer. A route it does not wrap is not caught. The two
@@ -391,15 +397,22 @@ export async function installRedirectGuard(context, page, state) {
  * delivered).
  */
 export const SPECULATION_RULES_OFF = `(() => {
+  // The native attribute reads and writes, taken before anything is wrapped.
+  const getAttr = Element.prototype.getAttribute;
+  const setAttr = Element.prototype.setAttribute;
   const off = (n) => {
-    if (n && n.nodeType === 1 && n.localName === 'script' && String(n.getAttribute('type') || '').trim().toLowerCase() === 'speculationrules') n.setAttribute('type', 'text/plain');
+    if (n && n.nodeType === 1 && n.localName === 'script' && String(getAttr.call(n, 'type') || '').trim().toLowerCase() === 'speculationrules') setAttr.call(n, 'type', 'text/plain');
   };
   const sweep = (n) => { off(n); if (n && typeof n.querySelectorAll === 'function') for (const s of n.querySelectorAll('script')) off(s); };
   // The node a method changes, and always its parent: changing any child of a script (a text node or an
   // element) makes Chromium prepare the script again.
   const self = (n) => { if (n) { off(n); off(n.parentNode); } };
-  new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) sweep(n); })
-    .observe(document, { childList: true, subtree: true });
+  new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.type === 'attributes') off(r.target);
+      else for (const n of r.addedNodes) sweep(n);
+    }
+  }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['type'] });
   const define = (proto, name, make) => {
     const d = proto && Object.getOwnPropertyDescriptor(proto, name);
     if (d) Object.defineProperty(proto, name, make(d));
@@ -430,11 +443,34 @@ export const SPECULATION_RULES_OFF = `(() => {
     const refuse = { [name]() { throw new DOMException('document.' + name + ' is refused under an origin allowlist', 'NotAllowedError'); } }[name];
     Object.defineProperty(Document.prototype, name, { configurable: false, enumerable: true, writable: false, value: refuse });
   }
-  setter(Node.prototype, ['textContent', 'nodeValue']);
   setter(Element.prototype, ['innerHTML', 'outerHTML']);
   setter(HTMLElement.prototype, ['innerText', 'outerText']);
   setter(HTMLScriptElement.prototype, ['text']);
   setter(CharacterData.prototype, ['data']);
+  // A script's type is checked again right after every write that can set it: the native setter runs first, then
+  // the stored attribute of the element it landed on is read, and speculationrules becomes text/plain. Checking the
+  // stored value (not the argument) means no argument that converts differently each time, and no attribute map or
+  // node taken from another realm, gets past it. A connected, unstarted script is therefore never left retyped into a
+  // live rule set for a later change no wrapper sees (the editor's execCommand). Any other write is caught by the
+  // observer's attribute records at the next microtask.
+  const method = (proto, name, after) => define(proto, name, (d) => (typeof d.value !== 'function' ? d : { ...d, value: function (...args) {
+    try { return d.value.apply(this, args); } finally { off(after(this, args)); }
+  } }));
+  for (const n of ['setAttribute', 'setAttributeNS', 'setAttributeNode', 'setAttributeNodeNS', 'toggleAttribute']) method(Element.prototype, n, (el) => el);
+  for (const n of ['setNamedItem', 'setNamedItemNS']) method(NamedNodeMap.prototype, n, (map, [attr]) => attr && attr.ownerElement);
+  const afterSet = (d, owner) => (typeof d.set !== 'function' ? d : { ...d, set: function (v) {
+    try { return d.set.call(this, v); } finally { off(owner(this)); }
+  } });
+  define(HTMLScriptElement.prototype, 'type', (d) => afterSet(d, (el) => el));
+  // An Attr's value, nodeValue and textContent all set the attribute: check its element after the write.
+  define(Attr.prototype, 'value', (d) => afterSet(d, (at) => at.ownerElement));
+  for (const n of ['textContent', 'nodeValue']) {
+    define(Node.prototype, n, (d) => (typeof d.set !== 'function' ? d : { ...d, set: function (v) {
+      if (this && this.nodeType === 2) { try { return d.set.call(this, v); } finally { off(this.ownerElement); } }
+      self(this);
+      return d.set.call(this, v);
+    } }));
+  }
 })();`;
 
 /**

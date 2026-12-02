@@ -423,3 +423,91 @@ test('a model version that echoes the key, whole or in part, comes back null', a
     assert.equal(value.model_version, REPLIES[provider].expected.model_version);
   }
 });
+
+// ── PR 5: more than one image, a response schema, the status of an HTTP error ──
+
+import { geminiSchema, openaiSchema, requestSettings, structuredOutputFor } from '../providers.mjs';
+
+const SCHEMA = { type: 'object', properties: { findings: { type: 'array', items: { type: 'object', properties: { severity: { type: 'string', enum: ['major', 'minor'] } }, required: ['severity'] } }, scores: { type: 'object', properties: { a: { type: 'integer' } }, required: ['a'] } }, required: ['findings', 'scores'] };
+
+async function sent(t, provider, b64, opts, respond) {
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return respond ? respond() : new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }], content: [{ type: 'text', text: 'ok' }], choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+  });
+  const cfg = { provider, apiKey: 'stand-in-value-0001', model: provider === 'mlx' ? 'local-m' : undefined, endpoint: provider === 'mlx' ? 'http://127.0.0.1:9/v1/chat/completions' : undefined };
+  await askVision(b64, 'the prompt', cfg, opts);
+  return bodies[0];
+}
+
+test('askVision sends a list of images in order, before the prompt text, for every adapter', async (t) => {
+  const g = await sent(t, 'google', ['AAA', 'BBB']);
+  assert.deepEqual(g.contents[0].parts.map((p) => p.inline_data?.data ?? p.text), ['AAA', 'BBB', 'the prompt']);
+  const a = await sent(t, 'anthropic', ['AAA', 'BBB']);
+  assert.deepEqual(a.messages[0].content.map((c) => c.source?.data ?? c.text), ['AAA', 'BBB', 'the prompt']);
+  const o = await sent(t, 'openai', ['AAA', 'BBB']);
+  assert.deepEqual(o.messages[0].content.map((c) => c.image_url?.url ?? c.text), ['data:image/png;base64,AAA', 'data:image/png;base64,BBB', 'the prompt']);
+  const one = await sent(t, 'google', 'CCC');
+  assert.deepEqual(one.contents[0].parts.map((p) => p.inline_data?.data ?? p.text), ['CCC', 'the prompt']);
+  const none = await sent(t, 'openai', null);
+  assert.deepEqual(none.messages[0].content, [{ type: 'text', text: 'the prompt' }]);
+});
+
+test('askVision sends a response schema only to a provider with a structured-output mode', async (t) => {
+  const g = await sent(t, 'google', 'A', { responseSchema: SCHEMA });
+  assert.equal(g.generationConfig.responseMimeType, 'application/json');
+  assert.deepEqual(g.generationConfig.responseSchema, geminiSchema(SCHEMA));
+  assert.equal(g.generationConfig.maxOutputTokens, DEFAULT_MAX_TOKENS);
+  const o = await sent(t, 'openai', 'A', { responseSchema: SCHEMA });
+  assert.deepEqual(o.response_format, { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema: openaiSchema(SCHEMA) } });
+  const a = await sent(t, 'anthropic', 'A', { responseSchema: SCHEMA });
+  assert.equal(JSON.stringify(a).includes('integer'), false);
+  const m = await sent(t, 'mlx', 'A', { responseSchema: SCHEMA });
+  assert.equal(m.response_format, undefined);
+  const plain = await sent(t, 'google', 'A');
+  assert.equal(plain.generationConfig.responseMimeType, undefined);
+  assert.deepEqual(['google', 'gemini', 'openai', 'anthropic', 'mlx'].map(structuredOutputFor), [true, true, true, false, false]);
+});
+
+test('geminiSchema and openaiSchema translate the subset', () => {
+  assert.deepEqual(geminiSchema(SCHEMA), {
+    type: 'OBJECT', propertyOrdering: ['findings', 'scores'], required: ['findings', 'scores'], properties: {
+      findings: { type: 'ARRAY', items: { type: 'OBJECT', properties: { severity: { type: 'STRING', format: 'enum', enum: ['major', 'minor'] } }, propertyOrdering: ['severity'], required: ['severity'] } },
+      scores: { type: 'OBJECT', properties: { a: { type: 'INTEGER' } }, propertyOrdering: ['a'], required: ['a'] },
+    },
+  });
+  const o = openaiSchema(SCHEMA);
+  assert.equal(o.additionalProperties, false);
+  assert.equal(o.properties.findings.items.additionalProperties, false);
+  assert.deepEqual(o.properties.scores.required, ['a']);
+});
+
+test('an HTTP error carries its status and the provider\'s short reason, also after the key is scrubbed', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ error: { type: 'overloaded_error' } }), { status: 529 }));
+  await assert.rejects(askVision('A', 'p', { provider: 'anthropic', apiKey: 'stand-in-value-0002' }), (e) => e.status === 529 && e.reason === 'overloaded_error' && e.message === 'anthropic HTTP 529 (overloaded_error)');
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 404 }));
+  await assert.rejects(askVision('A', 'p', { provider: 'google', apiKey: 'stand-in-value-0003', model: 'stand-in-value-0003-model' }), (e) => e.status === 404);
+});
+
+test('requestSettings names what a request sends: temperature and thinking (null when left out) and the output-token limit', () => {
+  assert.deepEqual(requestSettings({ provider: 'google', model: 'gemini-2.5-flash', thinkingBudget: 0, maxTokens: 2048 }), { temperature: null, thinking: 0, max_output_tokens: 2048 });
+  assert.deepEqual(requestSettings({ provider: 'google', model: 'gemini-3-pro', thinkingBudget: 0 }), { temperature: null, thinking: null, max_output_tokens: DEFAULT_MAX_TOKENS });
+  assert.deepEqual(requestSettings({ provider: 'anthropic', temperature: 0.2, thinking: 1024, maxTokens: 4096 }), { temperature: 0.2, thinking: 1024, max_output_tokens: 4096 });
+  assert.deepEqual(requestSettings({ provider: 'mlx', thinking: 'high' }), { temperature: null, thinking: null, max_output_tokens: DEFAULT_MAX_TOKENS });
+});
+
+test('a Google thinking model\'s thought parts are not part of the reply text', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'musing', thought: true }, { text: '{"a":1}' }] } }] }), { status: 200 }));
+  const r = await askVision('A', 'p', { provider: 'google', apiKey: 'stand-in-value-0004' });
+  assert.equal(r.text, '{"a":1}');
+});
+
+test('errorReason keeps only a documented error type: a short key piece wrapped in other characters, or any unknown token, is dropped', async () => {
+  const key = 'stand-in-value-9876543210';
+  assert.equal(errorReason(JSON.stringify({ error: { type: `${key.slice(0, 7)}Z` } }), key), null);
+  assert.equal(errorReason(JSON.stringify({ error: { status: 'SOMETHING_NEW' } }), key), null);
+  assert.equal(errorReason(JSON.stringify({ error: { code: 'custom_code', type: 'rate_limit_error' } }), key), 'rate_limit_error');
+  assert.equal(errorReason(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED' } }), key), 'RESOURCE_EXHAUSTED');
+  assert.equal(errorReason(JSON.stringify({ error: { code: 'insufficient_quota' } }), key), 'insufficient_quota');
+});
