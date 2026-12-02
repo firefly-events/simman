@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A `look` act** stores one viewport-sized PNG per scroll stop:
+  `do: { look: <name>, stops: [0, 0.5, 1] }` scrolls the document to
+  `f × (scrollHeight − clientHeight)` for each stop `f`, settles, and writes
+  `<--captures>/<name>/<index>.png` (named by the stop's index). The viewport size is never
+  changed. With `rubric`, `persona`, `view` and `page_state` each image is also judged as
+  `simman judge` judges it, and its report is written as `<index>.judge.json`. The step passes
+  when its images are written: a score, an unscored cell or a judge error never changes a
+  step's result, `flowPassed` or the exit code. A look that only stores needs no key. See
+  `docs/overlay-schema.md`.
+- **`simman run --color-scheme light|dark`** emulates that colour scheme in the browser
+  context (`prefers-color-scheme`). `runActualFlow` takes `colorScheme`.
+
 - **`simman judge`** scores stored screenshots (one subject image, or a `before=`/`after=`
   pair) against a rubric, as a persona, and writes a judge report (JSON, `schema: 1`):
   `simman judge <image>... --rubric <file> --persona <file> --view <id> --page-state <key>
@@ -33,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   method receives each call's usage.
 - **A `judge` role** joins `grounding`, `verify` and `synth`, with its own provider, model,
   temperature and thinking. The run report names its model with the others; `simman run`
-  never calls it and does not ask for its key. `runActualFlow` accepts a `judge` block.
+  calls it only for a `look` step that judges, and asks for its key only then.
+  `runActualFlow` accepts a `judge` block.
 
 - **`simman run --report <file>`** writes a run report (JSON, `schema: 1`) built from a
   fixed list of fields, and each step's viewport-sized screenshot to
@@ -122,7 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `simman judge` reads an image only when it is a regular file of at most 20 MB, opened without
   following a symbolic link or blocking, and under `--image-root` only inside that folder; the
   `--report` file is created before the first provider call. An HTTP error shows only a documented
-  error type.
+  error type. Under `--image-root` the opened file must be the file that was checked inside the
+  folder (same device and inode before and after the open; on Linux the descriptor's own path must
+  be inside the folder too), so a folder swapped for a link during the read is refused.
 - A provider error or a model reply that echoes a key no longer reaches a step's `why` or
   `actError`: every 8-character run of a key is replaced with `[REDACTED]`, the rule the
   HTTP error reason already used.

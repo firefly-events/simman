@@ -5,6 +5,8 @@
  *
  * Division of labor:
  *   - Native primitives (fill / tapRole / tapText / goto / wait) → Playwright
+ *   - Stored images (capture; look: one viewport PNG per scroll stop, optionally judged) → judged by their
+ *     files, never by a vision verify; a judge result never reaches a step's pass, flowPassed or the exit code
  *   - Selectorless clicks (how: "vision") → vision grounds pixels + real pointer
  *   - Per-step VERIFY → vision judge (hybrid: truth-signal authoritative when declared)
  *
@@ -41,14 +43,17 @@
  *   BASE_URL     — app base URL for goto steps using relative paths (default: http://localhost:3100)
  */
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { askVision, providerKeys, redactKey, resolveProviderConfig } from './providers.mjs';
 import {
-  browserEnv, createBlockState, EVIDENCE_ENTRY_LIMIT, evidenceText, evidenceUrl, installBlockRouting, installRedirectGuard, READ_ONLY_RULE,
-  removeBlockRouting, storageStateError, validateStorageState,
+  browserEnv, createBlockState, EVIDENCE_ENTRY_LIMIT, evidenceText, evidenceUrl, installBlockRouting, installRedirectGuard, parseColorScheme,
+  READ_ONLY_RULE, removeBlockRouting, storageStateError, validateStorageState,
 } from './browser-context.mjs';
+import { lookArgsProblem } from './bindings.mjs';
+import { DEFAULT_ASKS, JudgeError, judgeImages, loadPersonaFile, loadRubricFile } from './judge.mjs';
 
 // ─── Default config (env-driven; overridable per-call via opts) ──────────────
 
@@ -87,19 +92,21 @@ async function ask(b64, text, opts = {}, role = 'grounding') {
     if (!cfg.model) cfg.model = opts.model || DEFAULTS.model;
   }
   if (cfg.timeoutMs == null) cfg.timeoutMs = opts.timeoutMs ?? DEFAULTS.timeoutMs;
-  const count = (u) => {
-    if (typeof opts.evidence?.usage !== 'function') return;
-    try { opts.evidence.usage(u); } catch { /* a sink's failure never fails the step */ }
-  };
   let res;
   try {
     res = await askVision(b64, text, cfg);
   } catch (e) {
-    count(null);
+    countUsage(opts, null);
     throw e;
   }
-  count(res?.usage ?? null);
+  countUsage(opts, res?.usage ?? null);
   return redactKey(res?.text ?? '', providerKeys(cfg));
+}
+
+/** Hand one provider call's usage (or null) to the evidence sink, when the caller passed one with `usage`. */
+function countUsage(opts, u) {
+  if (typeof opts.evidence?.usage !== 'function') return;
+  try { opts.evidence.usage(u); } catch { /* a sink's failure never fails the step */ }
 }
 
 /** Every key a run's roles hold (and every key variable that is set): what a step's text must not show. */
@@ -468,9 +475,134 @@ export async function native(page, step, opts = {}) {
       await writeFile(file, await page.screenshot({ fullPage: !viewportOnly }));
       return { capture: file };
     }
+    case 'look':
+      return look(page, args, opts);
     default:
       throw new Error(`unknown native act: ${step.act}`);
   }
+}
+
+// ─── Look: one viewport image per scroll stop, optionally judged ──────────────
+//
+// For each stop f the document's scrolling element goes to f × (scrollHeight − clientHeight); the page
+// settles; the same position is applied again with the settled heights (content that loaded on the scroll
+// changes the range); then one PNG of the visible viewport is stored as <captures>/<name>/<index>.png. The
+// viewport size is never set, so each image is the device's viewport, the same kind as a viewport capture.
+// With a rubric and a persona each stored image is then judged (engine/judge.mjs) and its report written as
+// <index>.judge.json beside it. A judge result, a judge error or a file the judge cannot read is recorded in
+// the step and never changes its result: the step passes when every image was written.
+
+/** Scroll the document to stop `f`; runs in the page. Returns the position it set and the heights it used. */
+function scrollToStop(f) {
+  const el = document.scrollingElement || document.documentElement;
+  const scrollHeight = el.scrollHeight;
+  const clientHeight = el.clientHeight;
+  const top = f * Math.max(0, scrollHeight - clientHeight);
+  el.scrollTo({ top, behavior: 'instant' });
+  return { top, scrollHeight, clientHeight };
+}
+
+/** Create `file` (it must not exist; a symbolic link is not followed) with mode 0600 and write `data`. */
+async function writeNew(file, data) {
+  const fh = await open(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+  try {
+    await fh.chmod(0o600);
+    await fh.writeFile(data);
+  } finally {
+    await fh.close();
+  }
+}
+
+function viewportOf(page, opts = {}) {
+  try {
+    const v = typeof page.viewportSize === 'function' ? page.viewportSize() : null;
+    if (v?.width && v?.height) return { width: v.width, height: v.height };
+  } catch { /* no live size */ }
+  return opts.viewport ? { width: opts.viewport.width, height: opts.viewport.height } : null;
+}
+
+/** A judge error as one line that is safe to print: a JudgeError's own text, else a fixed line. */
+function judgeErrorLine(e, keys) {
+  return redactKey(e instanceof JudgeError ? String(e.message).split('\n')[0].slice(0, 300) : 'judge failed', keys);
+}
+
+export async function look(page, args, opts = {}) {
+  const problem = lookArgsProblem(args);
+  if (problem) throw new Error(`look ${problem}`);
+  if (!opts.capturesDir) throw new Error('look needs a captures directory (--captures <dir>)');
+  const before = viewportOf(page);
+  const dir = join(opts.capturesDir, args.name);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!(await lstat(dir)).isDirectory()) throw new Error(`look: ${args.name} in the captures directory is not a folder`);
+
+  const images = [];
+  const shots = [];
+  for (let k = 0; k < args.stops.length; k++) {
+    const f = args.stops[k];
+    await page.evaluate(scrollToStop, f);
+    await settle(page);
+    await page.evaluate(scrollToStop, f);
+    const shot = await page.screenshot({ fullPage: false });
+    const file = join(dir, `${k}.png`);
+    await writeNew(file, shot);
+    images.push(file);
+    shots.push(shot);
+  }
+  const after = viewportOf(page);
+  if (before && after && (before.width !== after.width || before.height !== after.height)) {
+    throw new Error('look: the viewport size changed during the step');
+  }
+  const out = { images };
+  if (args.rubric !== undefined) out.judge = await judgeLook(dir, shots, args, opts);
+  return { look: out };
+}
+
+/** Judge each stored image of a look; one entry per stop, never a throw. */
+async function judgeLook(dir, shots, args, opts) {
+  const keys = runKeys(opts);
+  let rubric;
+  let persona;
+  try {
+    rubric = opts.judgeFiles?.rubric?.get(args.rubric) ?? loadRubricFile(args.rubric);
+    persona = opts.judgeFiles?.persona?.get(args.persona) ?? loadPersonaFile(args.persona);
+  } catch (e) {
+    const error = judgeErrorLine(e, keys);
+    return shots.map((_, k) => ({ stop: k, report: null, error }));
+  }
+  const deps = opts.judgeDeps || {};
+  const base = typeof deps.ask === 'function' ? deps.ask : askVision;
+  // Every attempt is a provider call: the run's usage counts it, as it counts a verify.
+  const ask = async (...a) => {
+    let res;
+    try {
+      res = await base(...a);
+    } catch (e) {
+      countUsage(opts, null);
+      throw e;
+    }
+    countUsage(opts, res?.usage ?? null);
+    return res;
+  };
+  const out = [];
+  for (let k = 0; k < shots.length; k++) {
+    try {
+      const { report } = await judgeImages({
+        images: [{ role: 'subject', path: `${args.name}/${k}.png`, bytes: shots[k] }],
+        rubric, persona, view: args.view, pageState: args.page_state,
+        context: { scroll_stop: k, ...(opts.colorScheme ? { condition: opts.colorScheme } : {}) },
+        buildId: typeof opts.buildId === 'string' ? opts.buildId : null, session: null,
+        config: opts.judge, asks: args.asks ?? DEFAULT_ASKS, ask,
+        ...(typeof deps.sleep === 'function' ? { sleep: deps.sleep } : {}),
+        ...(typeof deps.now === 'function' ? { now: deps.now } : {}),
+      });
+      const file = join(dir, `${k}.judge.json`);
+      await writeNew(file, `${redactKey(JSON.stringify(report, null, 2), keys)}\n`);
+      out.push({ stop: k, report: file, cells: report.cells.length, scored: report.cells.filter((c) => c.status === 'scored').length });
+    } catch (e) {
+      out.push({ stop: k, report: null, error: judgeErrorLine(e, keys) });
+    }
+  }
+  return out;
 }
 
 // ─── Truth-signal evaluators ──────────────────────────────────────────────────
@@ -670,6 +802,7 @@ export async function runFlow(page, scenario, binding, opts = {}) {
         } else {
           const out = await native(page, b, opts);
           if (out?.capture) rec.capture = out.capture;
+          if (out?.look) rec.look = out.look;
           rec.acted = true;
         }
       } catch (e) {
@@ -677,11 +810,15 @@ export async function runFlow(page, scenario, binding, opts = {}) {
         rec.actError = redactKey(String(e.message || e).split('\n')[0], keys);
       }
 
-      // VERIFY — a capture step is judged by its file, never by a vision verify
-      // of its `expected` text, which describes the capture, not the page.
+      // VERIFY — a capture or look step is judged by its files, never by a vision
+      // verify of its `expected` text, which describes the images, not the page.
+      // A look's judge results are recorded in rec.look and read by nothing here.
       const isNativeCapture = b.how !== 'vision' && b.act === 'capture';
+      const isNativeLook = b.how !== 'vision' && b.act === 'look';
       if (isNativeCapture) {
         rec.verify = { pass: !!rec.capture, why: rec.capture ? 'capture written' : 'no capture written' };
+      } else if (isNativeLook) {
+        rec.verify = { pass: !!rec.look, why: rec.look ? 'look written' : 'no look written' };
       } else if (opts.skipVerify === true && b.how !== 'vision') {
         // --skip-verify: a native step makes no vision call; its act (or its truth) decides it.
       } else {
@@ -706,7 +843,7 @@ export async function runFlow(page, scenario, binding, opts = {}) {
         }
       }
 
-      const verdict = isNativeCapture && !rec.capture
+      const verdict = (isNativeCapture && !rec.capture) || (isNativeLook && !rec.look)
         ? { pass: false, basis: 'native-act' }
         : decidePass(rec, b);
       rec.pass = verdict.pass;
@@ -750,6 +887,7 @@ export async function runFlow(page, scenario, binding, opts = {}) {
       passBasis: r.passBasis,
       why: r.why || r.verify?.why,
       ...(r.capture ? { capture: r.capture } : {}),
+      ...(r.look ? { look: r.look } : {}),
       action: r.action,
       expected: r.expected,
     }),
@@ -798,8 +936,13 @@ function hasAllowedPost(networkState, blockState) {
 //   skipVerify     — true: native steps make no vision verify call (opt-in; vision steps still verify)
 //   evidence       — optional per-step evidence sink (see runFlow)
 //   idleTimeoutMs  — bound on each network-idle wait (default: Playwright's 30 s)
-//   judge          — optional judge role block ({ provider, model, apiKey, temperature, thinking }); a run
-//                    never calls it, it travels with the opts for a later judging step
+//   judge          — optional judge role block ({ provider, model, apiKey, temperature, thinking }); only a
+//                    judging look step calls it
+//   judgeFiles     — optional { rubric: Map<path, loadRubricFile result>, persona: Map<path, ...> } loaded
+//                    before the run (the CLI does, so a bad file fails before the browser starts)
+//   buildId        — optional build id a judging look's reports name as simman_sha
+//   colorScheme    — optional 'light' | 'dark': the browser context emulates it (with a provided page,
+//                    page.emulateMedia); omitted, the context is created as before
 //
 // SimMan's own browser is launched with the environment minus every provider key variable, and under
 // --read-only its context blocks service workers.
@@ -810,7 +953,7 @@ export async function runActualFlow(options = {}) {
     mlxEndpoint, mlxModel,
     snapDom = false, retryLimit, stepTimeoutMs,
     baseUrl, coords, viewport, headless = true,
-    page: providedPage, onStep, capturesDir, skipVerify = false, evidence, idleTimeoutMs,
+    page: providedPage, onStep, capturesDir, skipVerify = false, evidence, idleTimeoutMs, colorScheme, judgeFiles, buildId,
     deviceScaleFactor = 1, isMobile = false, hasTouch = false, storageState, block = [],
     // Provider selection (optional). `provider` sets a global default; `grounding`,
     // `verify` and `judge` are per-role override blocks ({ provider, model, endpoint, apiKey }).
@@ -826,6 +969,7 @@ export async function runActualFlow(options = {}) {
   }
 
   const selectedStorageState = validateStorageState(storageState);
+  const scheme = parseColorScheme(colorScheme);
 
   const opts = {
     mlx: mlxEndpoint || DEFAULTS.mlx,
@@ -848,6 +992,9 @@ export async function runActualFlow(options = {}) {
     skipVerify: skipVerify === true,
     evidence,
     idleTimeoutMs,
+    ...(scheme ? { colorScheme: scheme } : {}),
+    ...(judgeFiles ? { judgeFiles } : {}),
+    ...(typeof buildId === 'string' ? { buildId } : {}),
   };
 
   // Caller supplied a page → run directly; caller owns navigation + teardown.
@@ -860,6 +1007,7 @@ export async function runActualFlow(options = {}) {
         await installBlockRouting(context, blockState);
         await installRedirectGuard(context, providedPage, blockState);
       }
+      if (scheme && typeof providedPage.emulateMedia === 'function') await providedPage.emulateMedia({ colorScheme: scheme });
       return await runFlow(providedPage, scenario, overlay, opts);
     }
     finally { if (context) await removeBlockRouting(context, blockState); }
@@ -878,6 +1026,7 @@ export async function runActualFlow(options = {}) {
       hasTouch: opts.hasTouch,
       ...(opts.storageState ? { storageState: opts.storageState } : {}),
       ...(block.includes(READ_ONLY_RULE) ? { serviceWorkers: 'block' } : {}),
+      ...(scheme ? { colorScheme: scheme } : {}),
     };
     try {
       context = await browser.newContext(contextOptions);

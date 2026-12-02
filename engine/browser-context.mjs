@@ -19,6 +19,20 @@ export function parseDevice(value) {
   return { viewport: { width, height }, deviceScaleFactor, isMobile: touch, hasTouch: touch };
 }
 
+/** The colour schemes `--color-scheme` takes: the browser context emulates the one given. */
+export const COLOR_SCHEMES = Object.freeze(['light', 'dark']);
+
+/**
+ * A `--color-scheme` value: 'light' or 'dark' (undefined when none was given). Anything else throws an error that
+ * names the flag. The value is matched exactly, never trimmed or lower-cased.
+ */
+export function parseColorScheme(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string' && COLOR_SCHEMES.includes(value)) return value;
+  const shown = JSON.stringify(String(value)).slice(0, 40);
+  throw new Error(`--color-scheme must be "light" or "dark"; got ${shown}`);
+}
+
 export function validateStorageState(file) {
   if (file === undefined || file === null || file === '') return undefined;
   const path = resolve(String(file));
