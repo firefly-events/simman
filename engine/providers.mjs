@@ -98,20 +98,40 @@ function withTimeout(timeoutMs) {
   return { signal: AbortSignal.timeout(timeoutMs ?? DEFAULT_TIMEOUT_MS) };
 }
 
+/** Shortest run of characters treated as a piece of the key. */
+const KEY_FRAGMENT = 8;
+
+/**
+ * True when `value` could carry any part of the key: compared without case, a value
+ * shorter than KEY_FRAGMENT that occurs in the key, or any KEY_FRAGMENT-character
+ * run of a longer value that occurs in the key.
+ */
+function overlapsKey(value, apiKey) {
+  if (!apiKey) return false;
+  const v = value.toLowerCase();
+  const k = String(apiKey).toLowerCase();
+  if (v.length < KEY_FRAGMENT) return k.includes(v);
+  for (let i = 0; i + KEY_FRAGMENT <= v.length; i++) {
+    if (k.includes(v.slice(i, i + KEY_FRAGMENT))) return true;
+  }
+  return false;
+}
+
 /**
  * A short reason for an HTTP error: the provider's own error code, type or status
- * (for example `invalid_request_error` or `INVALID_ARGUMENT`). Never the body or
- * its message, which can echo the request; anything that is not a short token, or
- * that overlaps the key, is dropped.
+ * (for example `invalid_request_error` or `INVALID_ARGUMENT`), from the `error`
+ * object or the top level of the body. Never the body or its message, which can
+ * echo the request; anything that is not a short token, or that shares any run of
+ * KEY_FRAGMENT characters with the key (in any case), is dropped.
  */
 export function errorReason(bodyText, apiKey) {
   let j;
   try { j = JSON.parse(bodyText); } catch { return null; }
-  const e = j && typeof j === 'object' ? (j.error && typeof j.error === 'object' ? j.error : j) : null;
-  if (!e) return null;
-  for (const v of [e.code, e.type, e.status]) {
+  if (!j || typeof j !== 'object') return null;
+  const e = j.error && typeof j.error === 'object' ? j.error : {};
+  for (const v of [e.code, e.type, e.status, j.code, j.type, j.status]) {
     if (typeof v !== 'string' || !/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(v)) continue;
-    if (apiKey && (v.includes(apiKey) || apiKey.includes(v))) continue;
+    if (overlapsKey(v, apiKey)) continue;
     return v;
   }
   return null;
@@ -138,7 +158,13 @@ async function postJson(url, headers, body, timeoutMs, label, apiKey) {
     const reason = errorReason(text, apiKey);
     throw new Error(`${label} HTTP ${r.status}${reason ? ` (${reason})` : ''}`);
   }
-  return r.json();
+  // Parsed here, with a fixed message on failure: a parse error quotes the start of the body,
+  // which could be anything (the text is read and parsed directly when the response offers it).
+  try {
+    return typeof r.text === 'function' ? JSON.parse(await r.text()) : await r.json();
+  } catch {
+    throw new Error(`${label} HTTP ${r.status} (invalid JSON)`);
+  }
 }
 
 // ── Adapters ──────────────────────────────────────────────────────────────────

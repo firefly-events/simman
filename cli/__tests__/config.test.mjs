@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveProviders, loadConfigFile, missingKeyRoles, KEY_ENVS } from '../config.mjs';
-import { HOSTED_DEFAULT_MODELS } from '../../engine/providers.mjs';
+import { HOSTED_DEFAULT_MODELS, askVision } from '../../engine/providers.mjs';
 
 const EMPTY = {};
 
@@ -129,10 +129,15 @@ test('no --provider: the default model is still gemini-2.5-flash, and a role mod
 
 function withConfig(text, fn) {
   const dir = mkdtempSync(join(tmpdir(), 'simman-cfg-'));
+  const done = () => rmSync(dir, { recursive: true, force: true });
+  let result;
   try {
     writeFileSync(join(dir, 'simman.config.yaml'), text);
-    return fn(dir);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    result = fn(dir);
+  } catch (e) { done(); throw e; }
+  if (result && typeof result.then === 'function') return result.finally(done);
+  done();
+  return result;
 }
 
 test('a role\'s temperature and thinking reach that role only, and are absent when unset', () => {
@@ -208,4 +213,85 @@ test('a hosted provider given an endpoint is rejected before any call', () => {
 test('KEY_ENVS lists the five key variables', () => {
   assert.deepEqual([...new Set(Object.values(KEY_ENVS).flat())],
     ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY']);
+});
+
+// ── per-role maxTokens and bounds ──────────────────────────────────────────────
+
+/** The body askVision sends for one resolved role, through a faked fetch (no network). */
+async function requestBody(cfg) {
+  const saved = globalThis.fetch;
+  let body;
+  globalThis.fetch = async (url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, text: async () => '{}' }; };
+  try { await askVision('aW1n', 'prompt', { ...cfg, apiKey: 'stand-in-key' }); } finally { globalThis.fetch = saved; }
+  return body;
+}
+
+test('a role\'s maxTokens is read and reaches that role\'s request only', async () => {
+  await withConfig('provider: anthropic\nverify: { maxTokens: 4096 }\n', async (dir) => {
+    const r = resolveProviders({ flags: {}, env: {}, cwd: dir });
+    assert.equal(r.verify.maxTokens, 4096);
+    assert.equal(Object.hasOwn(r.grounding, 'maxTokens'), false);
+    assert.equal((await requestBody(r.verify)).max_tokens, 4096);
+    assert.equal((await requestBody(r.grounding)).max_tokens, 2048);
+  });
+  await withConfig('verify: { provider: google, maxTokens: 8192 }\n', async (dir) => {
+    const r = resolveProviders({ flags: {}, env: {}, cwd: dir });
+    assert.equal((await requestBody(r.verify)).generationConfig.maxOutputTokens, 8192);
+    assert.equal(r.grounding.maxTokens, 2048); // the Google default stays where unset
+  });
+});
+
+test('an Anthropic thinking budget below the role\'s maxTokens works; one at or above it is refused', async () => {
+  await withConfig('verify: { provider: anthropic, maxTokens: 8192, thinking: 4096 }\n', async (dir) => {
+    const r = resolveProviders({ flags: {}, env: {}, cwd: dir });
+    const body = await requestBody(r.verify);
+    assert.equal(body.max_tokens, 8192);
+    assert.deepEqual(body.thinking, { type: 'enabled', budget_tokens: 4096 });
+  });
+  for (const bad of [
+    'verify: { provider: anthropic, thinking: 2048 }\n', // not below the default 2048
+    'verify: { provider: anthropic, maxTokens: 4096, thinking: 4096 }\n',
+    'verify: { provider: anthropic, maxTokens: 4096, thinking: 512 }\n', // below Anthropic's 1024 floor
+  ]) {
+    withConfig(bad, (dir) => assert.throws(() => resolveProviders({ flags: {}, env: {}, cwd: dir }), (e) => e.code === 'CONFIG_INVALID', bad));
+  }
+});
+
+test('maxTokens, thinking and temperature out of range are config errors, not provider errors', () => {
+  for (const bad of [
+    'verify: { maxTokens: 0 }\n',
+    'verify: { maxTokens: 2.5 }\n',
+    'verify: { maxTokens: 1000000 }\n',
+    'verify: { maxTokens: "2048" }\n',
+    'verify: { provider: google, thinking: 1e300 }\n',
+    'verify: { provider: google, thinking: 200000 }\n',
+    'verify: { provider: anthropic, temperature: 1.5 }\n',
+    'verify: { provider: openai, temperature: 2.1 }\n',
+  ]) {
+    withConfig(bad, (dir) => assert.throws(() => resolveProviders({ flags: {}, env: {}, cwd: dir }), (e) => e.code === 'CONFIG_INVALID', bad));
+  }
+  withConfig('verify: { provider: openai, temperature: 1.5 }\ngrounding: { provider: anthropic, temperature: 1 }\n', (dir) => {
+    const r = resolveProviders({ flags: {}, env: {}, cwd: dir });
+    assert.equal(r.verify.temperature, 1.5);
+    assert.equal(r.grounding.temperature, 1);
+  });
+});
+
+test('a top-level endpoint is rejected when every role is hosted, by default or by --provider', () => {
+  withConfig('endpoint: "https://proxy.example/v1"\n', (dir) => {
+    assert.throws(() => resolveProviders({ flags: {}, env: {}, cwd: dir }), (e) => e.code === 'CONFIG_INVALID' && /host is fixed/.test(e.message));
+    assert.throws(() => resolveProviders({ flags: { provider: 'anthropic' }, env: {}, cwd: dir }), (e) => e.code === 'CONFIG_INVALID' && /host is fixed/.test(e.message));
+    // --local makes every role local, and the endpoint is theirs.
+    assert.equal(resolveProviders({ flags: { local: true }, env: {}, cwd: dir }).grounding.endpoint, 'https://proxy.example/v1');
+  });
+  withConfig('provider: mlx\nendpoint: "http://127.0.0.1:9000/v1/chat/completions"\n', (dir) => {
+    assert.throws(() => resolveProviders({ flags: { provider: 'openai' }, env: {}, cwd: dir }), (e) => e.code === 'CONFIG_INVALID');
+    assert.equal(resolveProviders({ flags: {}, env: {}, cwd: dir }).verify.endpoint, 'http://127.0.0.1:9000/v1/chat/completions');
+  });
+  // A top-level endpoint that a local role uses stays valid.
+  withConfig('endpoint: "http://127.0.0.1:9000/v1/chat/completions"\ngrounding: { provider: mlx }\n', (dir) => {
+    const r = resolveProviders({ flags: {}, env: {}, cwd: dir });
+    assert.equal(r.grounding.endpoint, 'http://127.0.0.1:9000/v1/chat/completions');
+    assert.equal(r.verify.provider, 'google');
+  });
 });

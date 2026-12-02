@@ -11,8 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Per-role `temperature` and `thinking`** in the config file. `thinking` takes each
   provider's own form: a token budget or a level for Google, a token budget (0 = off)
-  for Anthropic, a level (`reasoning_effort`) for OpenAI. A value of the wrong form is
-  a config error before any call.
+  for Anthropic, a level (`reasoning_effort`) for OpenAI. A value of the wrong form or
+  out of range (temperature 0 to 1 for Anthropic and 0 to 2 for the others; a thinking
+  budget up to 131072, and for Anthropic at least 1024 and below `maxTokens`) is a
+  config error before any call.
+- **Per-role `maxTokens`** in the config file (a whole number from 1 to 131072). It was
+  documented as a role setting but never read.
 - `simman doctor` checks every hosted key variable (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
   `GOOGLE_GENERATIVE_AI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) and reports
   which are set, by name only. A key for OpenAI or Anthropic alone now passes.
@@ -35,13 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hosted OpenAI requests use `max_completion_tokens` (local servers keep `max_tokens`).
 - An HTTP error from a provider reads `<provider> HTTP <status> (<reason>)`, with the
   provider's short error code or type as the reason. The response body is no longer
-  included in the message.
+  included in the message, and a reason that shares any 8-character run with the key
+  (in any letter case) is dropped.
+- A successful reply that is not JSON now reads `<provider> HTTP <status> (invalid JSON)`;
+  the parse error used to quote the start of the body.
 
 ### Security
 
 - A config that gives a hosted provider (`google`, `openai`, `anthropic`) an `endpoint`
   is rejected: hosted providers always use their fixed https host, with the key in a
-  request header only. Tests assert the host, the empty query string and the header
+  request header only. A top-level `endpoint` is rejected unless some role uses a local
+  provider. Tests assert the host, the empty query string and the header
   for each adapter.
 
 ## [0.2.0] - 2026-07-16
