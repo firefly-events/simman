@@ -216,7 +216,9 @@ async function postJson(url, headers, body, timeoutMs, label, apiKey) {
 
 const tokens = (n) => (Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0);
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const versionOf = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 200 ? v : null);
+/** A model name as providers write one (letters, digits and . _ : @ / -, at most 128 characters). */
+const MODEL_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+const versionOf = (v) => (typeof v === 'string' && MODEL_VERSION_RE.test(v) ? v : null);
 
 /** The token usage of a provider response, or null when it reports none. */
 export function usageOf(provider, j) {
@@ -232,7 +234,7 @@ export function usageOf(provider, j) {
   return { input_tokens: tokens(u.prompt_tokens), output_tokens: tokens(u.completion_tokens) };
 }
 
-/** The model version a provider response reports, or null. */
+/** The model version a provider response reports when it has a model name's shape, or null. */
 export function modelVersionOf(provider, j) {
   return versionOf(provider === 'google' ? j?.modelVersion : j?.model);
 }
@@ -313,11 +315,15 @@ async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFA
  * @param {object} cfg  resolved provider config ({ provider, model, endpoint, apiKey, timeoutMs })
  * @returns {Promise<{text: string, usage: {input_tokens: number, output_tokens: number}|null, model_version: string|null}>}
  *   The reply text, the token usage the provider reported (null when none) and the model version it reported
- *   (null when none). An error it throws never shows a key: any piece of one is replaced (redactKey).
+ *   (null when none, when it is not shaped like a model name, or when it holds any piece of a key). An error it
+ *   throws never shows a key: any piece of one is replaced (redactKey).
  */
 export async function askVision(b64, text, cfg = {}) {
   try {
-    return await dispatch(b64, text, cfg);
+    const res = await dispatch(b64, text, cfg);
+    const v = res.model_version;
+    if (v !== null && redactKey(v, providerKeys(cfg)) !== v) res.model_version = null;
+    return res;
   } catch (e) {
     const message = String(e?.message ?? e);
     const clean = redactKey(message, providerKeys(cfg));

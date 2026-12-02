@@ -11,7 +11,7 @@
  * and only after gate/ approval.
  */
 import { validateBindings } from '../engine/bindings.mjs';
-import { askVision } from '../engine/providers.mjs';
+import { askVision, providerKeys, redactKey } from '../engine/providers.mjs';
 import { browserEnv, createBlockState, installBlockRouting, installRedirectGuard, removeBlockRouting, storageStateError, validateStorageState } from '../engine/browser-context.mjs';
 
 const SCHEMA_HINT = `Return ONLY a JSON object, no prose, no code fences:
@@ -204,7 +204,8 @@ export async function synthesize({
       const prompt = attempt === 0
         ? basePrompt
         : `${basePrompt}\n\nYour previous attempt was invalid: ${lastErr}\nReturn corrected JSON only.`;
-      const raw = (await askVision(withScreenshot ? ctx.screenshot : null, prompt, cfg)).text;
+      // Any piece of a key in the reply is replaced: it is kept as lastRaw, which the CLI prints on failure.
+      const raw = redactKey((await askVision(withScreenshot ? ctx.screenshot : null, prompt, cfg)).text, providerKeys(cfg));
       lastRaw = String(raw);
       const plan = parsePlan(raw);
       if (!plan) { lastErr = 'output was not a valid plan JSON object'; continue; }

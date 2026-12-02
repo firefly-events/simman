@@ -396,3 +396,30 @@ test('a thrown provider error never shows the key, whole or in pieces; a clean e
     assert.equal(second.error, clean);
   }
 });
+
+// ── model_version: a model name's shape, and never a piece of a key (PR 4 review, finding 3) ──────
+
+test('model_version keeps a model name and drops anything else', () => {
+  for (const v of ['gemini-3.5-flash-lite', 'models/gemini-2.5-flash', 'claude-sonnet-4-6@20260101', 'gpt-4o:ft-org', 'Qwen2.5-VL-7B', 'a'.repeat(128)]) {
+    assert.equal(modelVersionOf('openai', { model: v }), v, v);
+  }
+  for (const v of ['', '-leading', 'has space', 'quote"', 'new\nline', 'tab\t', 'a'.repeat(129), 'ünïcode', '<b>', 'x?k=v', 42, null]) {
+    assert.equal(modelVersionOf('openai', { model: v }), null, JSON.stringify(v));
+    assert.equal(modelVersionOf('google', { modelVersion: v }), null, JSON.stringify(v));
+  }
+});
+
+test('a model version that echoes the key, whole or in part, comes back null', async () => {
+  for (const provider of ['google', 'anthropic', 'openai', 'mlx']) {
+    for (const echoed of [LONG_STAND_IN, `m-${LONG_STAND_IN.slice(6, 20)}`, LONG_STAND_IN.slice(4, 16).toUpperCase()]) {
+      const body = JSON.parse(JSON.stringify(REPLIES[provider].body));
+      if (provider === 'google') body.modelVersion = echoed; else body.model = echoed;
+      const { value } = await ask({ provider, apiKey: LONG_STAND_IN }, body);
+      assert.equal(value.model_version, null, `${provider}: ${echoed}`);
+      assert.equal(value.text, REPLIES[provider].expected.text);
+    }
+    // The same reply with no key piece keeps its version.
+    const { value } = await ask({ provider, apiKey: LONG_STAND_IN }, REPLIES[provider].body);
+    assert.equal(value.model_version, REPLIES[provider].expected.model_version);
+  }
+});
