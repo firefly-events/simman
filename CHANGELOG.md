@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`simman judge`** scores stored screenshots (one subject image, or a `before=`/`after=`
+  pair) against a rubric, as a persona, and writes a judge report (JSON, `schema: 1`):
+  `simman judge <image>... --rubric <file> --persona <file> --view <id> --page-state <key>
+  --context <json> --build-id <sha> [--asks N] [--report <file>]`. The rubric's
+  applicability table picks the criteria; a criterion's `stops` and `needs` narrow them. A
+  model reply must be strict JSON that matches the reply schema exactly, or it is retried
+  (at most three times) and then has no score. Each cell gives every ask's score, the
+  lower-middle median, the range and the number of valid asks; repeated major findings are
+  counted apart. The rubric and persona schemas, the reply rules and the report are in
+  `docs/judge.md`.
+- **`askVision` takes a list of images and a response schema** (`opts.responseSchema`).
+  Google and OpenAI get it as their structured-output mode; other providers do not.
+  An HTTP error carries `status` and the provider's short `reason`.
+
 - **Every provider call returns its text, token usage and model version.** `askVision` and
   each adapter resolve to `{ text, usage, model_version }`: `usage` is
   `{ input_tokens, output_tokens }` as the provider reported them (or `null`), and
@@ -93,6 +107,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `simman judge` treats screenshot text as untrusted: the reply must match the schema exactly
+  (no extra field, no criterion that was not asked, no score off the scale), finding text and
+  region are cut to 500 and 120 characters and lose every control, format, bidirectional and
+  zero-width character, and only `size`, `scroll_stop` and `condition` of `--context` reach the
+  prompt. A judge run makes at most `asks` x 4 requests, each with an output-token limit. The
+  report is built field by field, and a test plants a stand-in key in every key variable and in
+  the role config and finds it in no output, error or report file.
+- Under `--allow-origin`, a script's type can no longer be changed to `speculationrules` once the
+  script exists (attribute, attribute-node and attribute-map setters, and the `type` setter store
+  `text/plain`), so an editor command on such a script cannot start a rule set.
 - A provider error or a model reply that echoes a key no longer reaches a step's `why` or
   `actError`: every 8-character run of a key is replaced with `[REDACTED]`, the rule the
   HTTP error reason already used.

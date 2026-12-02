@@ -197,7 +197,10 @@ async function postJson(url, headers, body, timeoutMs, label, apiKey) {
     let text = '';
     try { text = await r.text(); } catch { /* the reason stays unknown */ }
     const reason = errorReason(text, apiKey);
-    throw new Error(`${label} HTTP ${r.status}${reason ? ` (${reason})` : ''}`);
+    const err = new Error(`${label} HTTP ${r.status}${reason ? ` (${reason})` : ''}`);
+    err.status = r.status;
+    err.reason = reason;
+    throw err;
   }
   // Parsed here, with a fixed message on failure: a parse error quotes the start of the body,
   // which could be anything (the text is read and parsed directly when the response offers it).
@@ -241,22 +244,86 @@ export function modelVersionOf(provider, j) {
 
 const reply = (provider, j, text) => ({ text, usage: usageOf(provider, j), model_version: modelVersionOf(provider, j) });
 
+/** The images of a call: `b64` is one base64 PNG, a list of them (sent in order), or null/empty for none. */
+const imagesOf = (b64) => (Array.isArray(b64) ? b64 : [b64]).filter((x) => typeof x === 'string' && x.length > 0);
+
+/** Providers with a structured-output mode that askVision uses when given a response schema. */
+const STRUCTURED_OUTPUT = Object.freeze(['google', 'gemini', 'openai']);
+
+/** True when askVision sends a response schema to this provider (a JSON reply constrained by the schema). */
+export function structuredOutputFor(provider) {
+  return STRUCTURED_OUTPUT.includes(provider);
+}
+
+/**
+ * A JSON-schema subset (type, properties, required, items, enum) in Gemini's Schema form: upper-case types,
+ * `format: enum` beside an enum, `propertyOrdering` in the order the properties are written, and no
+ * additionalProperties (Gemini has none; the caller checks the reply anyway).
+ */
+export function geminiSchema(schema) {
+  if (!isObject(schema)) return schema;
+  const out = {};
+  if (typeof schema.type === 'string') out.type = schema.type.toUpperCase();
+  if (Array.isArray(schema.enum)) { out.format = 'enum'; out.enum = [...schema.enum]; }
+  if (isObject(schema.properties)) {
+    out.properties = Object.fromEntries(Object.entries(schema.properties).map(([k, v]) => [k, geminiSchema(v)]));
+    out.propertyOrdering = Object.keys(schema.properties);
+  }
+  if (Array.isArray(schema.required)) out.required = [...schema.required];
+  if (isObject(schema.items)) out.items = geminiSchema(schema.items);
+  return out;
+}
+
+/** The same subset for OpenAI's strict json_schema mode: every object closed, every property required. */
+export function openaiSchema(schema) {
+  if (!isObject(schema)) return schema;
+  const out = {};
+  if (schema.type !== undefined) out.type = schema.type;
+  if (Array.isArray(schema.enum)) out.enum = [...schema.enum];
+  if (isObject(schema.properties)) {
+    out.properties = Object.fromEntries(Object.entries(schema.properties).map(([k, v]) => [k, openaiSchema(v)]));
+    out.required = Object.keys(schema.properties);
+    out.additionalProperties = false;
+  }
+  if (isObject(schema.items)) out.items = openaiSchema(schema.items);
+  return out;
+}
+
+/**
+ * The request settings a call to this resolved config sends, as a judge report names them: the temperature
+ * and thinking setting (null when the request leaves them out) and the output-token limit (always sent).
+ */
+export function requestSettings(cfg = {}) {
+  const provider = cfg.provider || 'mlx';
+  const hosted = ['google', 'gemini', 'openai', 'anthropic'].includes(provider);
+  let thinking = hosted && cfg.thinking != null ? cfg.thinking : null;
+  if (thinking === null && (provider === 'google' || provider === 'gemini') && cfg.thinkingBudget != null
+    && /2\.5/.test(cfg.model || HOSTED_DEFAULT_MODELS.google)) thinking = cfg.thinkingBudget;
+  return {
+    temperature: cfg.temperature != null ? cfg.temperature : null,
+    thinking,
+    max_output_tokens: cfg.maxTokens ?? DEFAULT_MAX_TOKENS,
+  };
+}
+
 // ── Adapters ──────────────────────────────────────────────────────────────────
 
 // OpenAI-compatible chat/completions (covers local MLX + OpenAI hosted).
 // b64 null/empty → text-only (synthesis from a DOM/a11y summary, no screenshot).
 // Hosted OpenAI takes `max_completion_tokens` (required by its reasoning models)
 // and `reasoning_effort` for thinking; a local server takes `max_tokens`.
-async function askOpenAICompat({ endpoint, apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, temperature, thinking, hosted = false }) {
+async function askOpenAICompat({ endpoint, apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, temperature, thinking, hosted = false, responseSchema }) {
   const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
-  const content = b64
-    ? [{ type: 'image_url', image_url: { url: `data:image/png;base64,${b64}` } }, { type: 'text', text }]
-    : [{ type: 'text', text }];
+  const content = [
+    ...imagesOf(b64).map((img) => ({ type: 'image_url', image_url: { url: `data:image/png;base64,${img}` } })),
+    { type: 'text', text },
+  ];
   const body = { model, messages: [{ role: 'user', content }] };
   if (hosted) body.max_completion_tokens = maxTokens;
   else body.max_tokens = maxTokens;
   if (temperature != null) body.temperature = temperature;
   if (hosted && thinking != null) body.reasoning_effort = thinking;
+  if (hosted && responseSchema) body.response_format = { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema: openaiSchema(responseSchema) } };
   const j = await postJson(endpoint, headers, body, timeoutMs, hosted ? 'openai' : 'openai-compat', apiKey);
   return reply('openai', j, j.choices?.[0]?.message?.content ?? '');
 }
@@ -265,9 +332,10 @@ async function askOpenAICompat({ endpoint, apiKey, model, b64, text, timeoutMs, 
 async function askAnthropic({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, temperature, thinking }) {
   if (!apiKey) throw new Error('anthropic provider requires ANTHROPIC_API_KEY');
   const headers = { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' };
-  const content = b64
-    ? [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } }, { type: 'text', text }]
-    : [{ type: 'text', text }];
+  const content = [
+    ...imagesOf(b64).map((img) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: img } })),
+    { type: 'text', text },
+  ];
   const body = {
     model: model || HOSTED_DEFAULT_MODELS.anthropic,
     max_tokens: maxTokens,
@@ -283,14 +351,12 @@ async function askAnthropic({ apiKey, model, b64, text, timeoutMs, maxTokens = D
 }
 
 // Google Gemini generateContent.
-async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, thinkingBudget, temperature, thinking }) {
+async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFAULT_MAX_TOKENS, thinkingBudget, temperature, thinking, responseSchema }) {
   if (!apiKey) throw new Error('google provider requires GOOGLE_API_KEY / GEMINI_API_KEY');
   const m = model || HOSTED_DEFAULT_MODELS.google;
   // Key goes in a header, not the query string — URLs leak into proxy/TLS-inspection logs.
   const url = HOSTED_URLS.google(m);
-  const parts = b64
-    ? [{ inline_data: { mime_type: 'image/png', data: b64 } }, { text }]
-    : [{ text }];
+  const parts = [...imagesOf(b64).map((img) => ({ inline_data: { mime_type: 'image/png', data: img } })), { text }];
   // Gemini 2.5 thinking models spend output tokens on internal reasoning, which can
   // starve the visible answer. Give the answer headroom and let callers cap (or
   // disable) the thinking budget so the structured plan actually comes back.
@@ -302,25 +368,32 @@ async function askGoogle({ apiKey, model, b64, text, timeoutMs, maxTokens = DEFA
   } else if (thinkingBudget != null && /2\.5/.test(m)) {
     generationConfig.thinkingConfig = { thinkingBudget };
   }
+  if (responseSchema) {
+    generationConfig.responseMimeType = 'application/json';
+    generationConfig.responseSchema = geminiSchema(responseSchema);
+  }
   const body = { contents: [{ parts }], generationConfig };
   const j = await postJson(url, { 'x-goog-api-key': apiKey }, body, timeoutMs, 'google', apiKey);
-  return reply('google', j, (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('') ?? '');
+  return reply('google', j, (j.candidates?.[0]?.content?.parts || []).filter((p) => !p?.thought).map((p) => p?.text || '').join('') ?? '');
 }
 
 /**
  * Unified vision ask. Dispatches to the configured provider.
  *
- * @param {string} b64  base64 PNG screenshot
+ * @param {string|string[]|null} b64  base64 PNG screenshot, or a list of them sent in order (null: text only)
  * @param {string} text prompt
  * @param {object} cfg  resolved provider config ({ provider, model, endpoint, apiKey, timeoutMs })
+ * @param {{responseSchema?: object}} [opts]  a JSON-schema subset (type, properties, required, items, enum) for
+ *   the reply; sent only to a provider with a structured-output mode (structuredOutputFor)
  * @returns {Promise<{text: string, usage: {input_tokens: number, output_tokens: number}|null, model_version: string|null}>}
  *   The reply text, the token usage the provider reported (null when none) and the model version it reported
  *   (null when none, when it is not shaped like a model name, or when it holds any piece of a key). An error it
- *   throws never shows a key: any piece of one is replaced (redactKey).
+ *   throws never shows a key: any piece of one is replaced (redactKey). An HTTP error carries `status` and the
+ *   provider's short `reason` (errorReason) as properties.
  */
-export async function askVision(b64, text, cfg = {}) {
+export async function askVision(b64, text, cfg = {}, opts = {}) {
   try {
-    const res = await dispatch(b64, text, cfg);
+    const res = await dispatch(b64, text, cfg, opts.responseSchema || null);
     const v = res.model_version;
     if (v !== null && redactKey(v, providerKeys(cfg)) !== v) res.model_version = null;
     return res;
@@ -330,11 +403,12 @@ export async function askVision(b64, text, cfg = {}) {
     if (clean === message) throw e;
     const scrubbed = new Error(clean);
     if (e?.name) scrubbed.name = e.name;
+    if (Number.isInteger(e?.status)) scrubbed.status = e.status;
     throw scrubbed;
   }
 }
 
-function dispatch(b64, text, cfg) {
+function dispatch(b64, text, cfg, responseSchema) {
   const provider = cfg.provider || 'mlx';
   // Request settings: each is sent only when set (maxTokens falls back to DEFAULT_MAX_TOKENS).
   const settings = { maxTokens: cfg.maxTokens ?? undefined, temperature: cfg.temperature, thinking: cfg.thinking };
@@ -353,7 +427,7 @@ function dispatch(b64, text, cfg) {
         endpoint: HOSTED_URLS.openai,
         apiKey: cfg.apiKey || envKey('OPENAI_API_KEY'),
         model: cfg.model || HOSTED_DEFAULT_MODELS.openai,
-        b64, text, timeoutMs: cfg.timeoutMs, ...settings, hosted: true,
+        b64, text, timeoutMs: cfg.timeoutMs, ...settings, hosted: true, responseSchema,
       });
     case 'anthropic':
       return askAnthropic({
@@ -365,7 +439,7 @@ function dispatch(b64, text, cfg) {
       return askGoogle({
         apiKey: cfg.apiKey || envKey('GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'),
         model: cfg.model, b64, text, timeoutMs: cfg.timeoutMs, ...settings,
-        thinkingBudget: cfg.thinkingBudget,
+        thinkingBudget: cfg.thinkingBudget, responseSchema,
       });
     default:
       throw new Error(`unknown vision provider: ${provider}`);

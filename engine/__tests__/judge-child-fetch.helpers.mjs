@@ -1,7 +1,7 @@
-// Preloaded (node --import) into the child process of the judge canary test. It replaces fetch
-// with one of the fake providers in judge-fakes.helpers.mjs, chosen by FAKE_PROVIDER and
-// FAKE_PROVIDER_MODE. A request that does not carry the expected key in its header fails. Each
-// request that does appends one line to FAKE_SENT_LOG (never the key), so the test can count them.
+// Preloaded (node --import) into the child process of the judge canary test. It replaces fetch with one of the
+// fake providers in judge-fakes.helpers.mjs, chosen by FAKE_PROVIDER and FAKE_PROVIDER_MODE, and replaces
+// setTimeout's delay with 0 so the retry backoff does not slow the test. A request that does not carry the
+// expected key in its header fails. Each request that does appends one line to FAKE_SENT_LOG (never the key).
 import { appendFileSync } from 'node:fs';
 import { LEAKY, keySent } from './judge-fakes.helpers.mjs';
 
@@ -18,3 +18,5 @@ globalThis.fetch = async (url, init) => {
   appendFileSync(process.env.FAKE_SENT_LOG, `${provider} ${new URL(String(url)).host}\n`);
   return respond(String(url), init);
 };
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, _ms, ...args) => realSetTimeout(fn, 0, ...args);

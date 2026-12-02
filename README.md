@@ -153,6 +153,28 @@ SimMan launches its browser with the environment minus every provider key variab
 browser you launched, launch it the same way: `browserEnv()` in
 `engine/browser-context.mjs` returns such an environment.
 
+### Judging stored screenshots
+
+`simman judge` scores stored screenshots against a rubric, as a persona, and makes no
+browser run:
+
+```bash
+simman judge shots/home.png --rubric rubric.yaml --persona persona.yaml \
+  --view home --page-state loaded --context '{"size":"desktop","scroll_stop":0}' \
+  --build-id "$(git rev-parse HEAD)" --report home.judge.json
+```
+
+The rubric's applicability table, keyed by view, page state and persona, decides which
+criteria are asked; the model never chooses. Each image is asked `--asks` times (default
+5). A reply is read with `JSON.parse` and checked against a strict schema: an extra
+field, a score for a criterion that was not asked, a score off the scale or a finding of
+another shape is rejected and asked again (up to three retries), and an ask that never
+gets a valid reply has no score. Each cell reports every ask's score, the median (the
+lower middle value for an even count), the range and how many asks were valid; a cell
+with fewer than three valid asks is `unscored`. The `judge` role of the config picks the
+provider, model and request settings; the provider's structured-output mode is used where
+it has one. See `docs/judge.md` for the rubric and persona schemas and the report.
+
 ### Request blocking
 
 Use repeatable `--block <pattern>` flags, or a `block` array in config, to abort
@@ -192,7 +214,12 @@ script through these routes only: `appendChild`, `insertBefore`, `replaceChild`,
 `setHTMLUnsafe`, the `Range` methods `insertNode` and `surroundContents`,
 `Text.splitText`, the text methods `appendData`, `insertData` and `replaceData`, and
 the setters `textContent`, `innerHTML`, `outerHTML`, `innerText`, `outerText`, `text`,
-`data` and `nodeValue`, whether the change is to a script or to any child of one.
+`data` and `nodeValue`, whether the change is to a script or to any child of one. A
+script's type cannot become `speculationrules` once the script exists: `setAttribute`,
+`setAttributeNS`, `setAttributeNode`, `setAttributeNodeNS`, the attribute map's
+`setNamedItem` and `setNamedItemNS`, the `type` setter, and an attribute node's `value`,
+`nodeValue` and `textContent` store `text/plain` instead, so a later edit to such a script
+(the editor's `execCommand`, for example) cannot start a rule set.
 `document.write` and `document.writeln` refuse, since the parser reads what they write
 before any check can run. A rule set named in a `Speculation-Rules` response header is
 refused. A route not listed here is not caught.
