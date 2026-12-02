@@ -23,6 +23,7 @@ Usage:
   simman run <scenario.yaml> [options]
   simman synthesize <url> "<goal>" [options]
   simman doctor [--local] [--fix]
+  simman judge <image.png> --rubric <file> --persona <file>   (prototype; see: simman judge --help)
 
 Options:
   --local               use a local MLX vision model (default: hosted)
@@ -56,6 +57,9 @@ Exit codes: 0 pass · 1 fail · 2 error · 3 rejected at gate`;
 export async function run(argv, io = {}) {
   const log = io.log || console.log;
   const errLog = io.errLog || console.error;
+
+  // `judge` (prototype) has its own flags, so it is handed its arguments before the shared parser.
+  if (argv[0] === 'judge') return (await import('../engine/judge.mjs')).judgeCommand(argv.slice(1), io);
 
   let parsed;
   try {
