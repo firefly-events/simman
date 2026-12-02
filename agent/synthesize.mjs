@@ -12,7 +12,7 @@
  */
 import { validateBindings } from '../engine/bindings.mjs';
 import { askVision } from '../engine/providers.mjs';
-import { createBlockState, installBlockRouting, installRedirectGuard, removeBlockRouting, storageStateError, validateStorageState } from '../engine/browser-context.mjs';
+import { browserEnv, createBlockState, installBlockRouting, installRedirectGuard, removeBlockRouting, storageStateError, validateStorageState } from '../engine/browser-context.mjs';
 
 const SCHEMA_HINT = `Return ONLY a JSON object, no prose, no code fences:
 {
@@ -156,7 +156,8 @@ export async function synthesize({
     if (!workPage) {
       if (!url) throw new Error('synthesize: url is required when no page is given');
       const { chromium } = await import('playwright');
-      browser = await chromium.launch({ headless });
+      // The browser gets the environment minus every provider key variable.
+      browser = await chromium.launch({ headless, env: browserEnv() });
       try {
         context = await browser.newContext({
           viewport, deviceScaleFactor, isMobile, hasTouch,

@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`simman run --report <file>`** writes a run report (JSON, `schema: 1`) built from a
+  fixed list of fields, and each step's viewport-sized screenshot to
+  `<file>.steps/NN.png`. Each step also records its page origin, console messages, page
+  errors, failed requests, blocked requests and timing. stdout is unchanged. See
+  `docs/overlay-schema.md`.
+- **`--build-id <id>`** is stored in the run report as `simman_sha`.
+- **`--skip-verify`** (opt-in) runs native steps without a vision verify call; `vision`
+  steps are still verified. With it, a scenario with no `vision` step needs no API key.
+- **`capture` takes `viewport: true`** for a PNG of the visible viewport, leaving the
+  viewport size unchanged. Without it a capture is full-page, as before.
+- `runActualFlow` takes `skipVerify`, `evidence` (a per-step sink) and `idleTimeoutMs`
+  (a bound on each network-idle wait; Playwright's 30 s by default).
+
 - **Method rules for `--block`.** A rule may name methods, in any case:
   `POST /api/orders` aborts only a POST to a matching URL; `!GET, HEAD /api/`
   aborts every method except those. A pattern with no space matches every
@@ -68,6 +81,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The browser SimMan launches (for `simman run` and `simman synthesize`) gets the
+  environment without any provider key variable, or any other variable whose name ends
+  in `_API_KEY`. `browserEnv()` is exported for callers that launch their own.
+- The run report is built field by field; console messages and page errors are cut to
+  500 characters, at most 50 per step, cleaned of control characters, and URLs in them
+  are redacted like blocked requests. A test plants a stand-in key in the config file and
+  in every key variable and finds it in no output.
+- Under `--allow-origin`, speculation rules added through `replaceChildren`,
+  `Range.insertNode`, `Range.surroundContents`, or as text added to an empty rules
+  script are made inert too.
+- Under `--read-only`, SimMan's own browser context blocks service workers.
 - A config that gives a hosted provider (`google`, `openai`, `anthropic`) an `endpoint`
   is rejected: hosted providers always use their fixed https host, with the key in a
   request header only. A top-level `endpoint` is rejected unless some role uses a local

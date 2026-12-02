@@ -228,6 +228,14 @@ function recordBlocked(state, method, url, request) {
   state.blockedRequestKeys.add(requestKey(method, url));
   if (state.blocked.length >= BLOCKED_LIMIT) { state.blockedDropped++; return; }
   const active = state.active || { i: null, action: 'navigation' };
+  state.blocked.push({ method, url: redactUrl(url), i: active.i ?? null, action: active.action || 'navigation' });
+}
+
+/**
+ * A URL as reports show it: credentials and fragment removed, every query value replaced. Used for blocked
+ * requests and for every URL the run report's evidence holds.
+ */
+export function redactUrl(url) {
   let safeUrl = String(url);
   try {
     const parsed = new URL(safeUrl);
@@ -237,7 +245,41 @@ function recordBlocked(state, method, url, request) {
     for (const key of parsed.searchParams.keys()) parsed.searchParams.set(key, 'REDACTED');
     safeUrl = parsed.toString();
   } catch { safeUrl = safeUrl.split('#')[0].replace(/([?&][^=&#]+)=([^&#]*)/g, '$1=[REDACTED]'); }
-  state.blocked.push({ method, url: safeUrl, i: active.i ?? null, action: active.action || 'navigation' });
+  return safeUrl;
+}
+
+/** Longest console message or page error kept as evidence, in characters. */
+export const EVIDENCE_TEXT_LIMIT = 500;
+/** Most console messages, page errors or failed requests kept per step. */
+export const EVIDENCE_ENTRY_LIMIT = 50;
+// C0 and C1 controls (tab, CR and LF become a space) and the invisible format characters that can reorder
+// or hide text (bidirectional overrides and isolates, zero-width characters, the byte-order mark).
+const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+const URL_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()[\]{}`]+/gi;
+
+/**
+ * Page-controlled text (a console message, a page error) as evidence: control characters removed, every
+ * URL in it redacted as a blocked request's is, cut to EVIDENCE_TEXT_LIMIT characters.
+ */
+export function evidenceText(text) {
+  const raw = String(text ?? '').slice(0, EVIDENCE_TEXT_LIMIT * 8);
+  const clean = raw.replace(/[\t\r\n]+/g, ' ').replace(CONTROL_RE, '');
+  return clean.replace(URL_IN_TEXT_RE, (u) => redactUrl(u)).slice(0, EVIDENCE_TEXT_LIMIT);
+}
+
+/** Provider key variables. The browser never inherits them, nor any other variable named *_API_KEY. */
+export const KEY_VARIABLES = Object.freeze([
+  'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
+]);
+
+/** The environment a browser SimMan launches gets: `env` without any key variable. */
+export function browserEnv(env = process.env) {
+  const out = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined || KEY_VARIABLES.includes(name) || /(^|_)API_KEY$/i.test(name)) continue;
+    out[name] = value;
+  }
+  return out;
 }
 
 export async function installBlockRouting(context, state, page) {
@@ -307,28 +349,51 @@ export async function installRedirectGuard(context, page, state) {
  * Speculation rules make Chromium prefetch or prerender a URL from its browser process, where neither
  * context routing nor the Fetch domain sees the request. Under an origin allowlist this script runs in
  * every document before the page's own scripts: it turns every `<script type="speculationrules">` into an
- * inert script before Chromium reads it (a parser-inserted one at the microtask checkpoint the parser
- * runs before preparing a script; a script-inserted one in the DOM insertion methods). Rules delivered by
- * the Speculation-Rules response header are refused by the backstop (their JSON is never delivered).
+ * inert script before Chromium reads it. A parser-inserted one is caught at the microtask checkpoint the
+ * parser runs before preparing a script. A script-inserted one is caught in the DOM methods that insert
+ * nodes (on Node, Element, Document, DocumentFragment, CharacterData and Range) and in the setters that
+ * give an element its text (textContent, innerHTML, innerText, outerText, text, data, nodeValue): each
+ * wrapper first checks the node it changes (or a text node's parent) and every node it inserts, so rules
+ * added to an empty speculation-rules script already in the page are inert too. Rules delivered by the
+ * Speculation-Rules response header are refused by the backstop (their JSON is never delivered).
  */
 export const SPECULATION_RULES_OFF = `(() => {
   const off = (n) => {
     if (n && n.nodeType === 1 && n.localName === 'script' && String(n.getAttribute('type') || '').trim().toLowerCase() === 'speculationrules') n.setAttribute('type', 'text/plain');
   };
   const sweep = (n) => { off(n); if (n && typeof n.querySelectorAll === 'function') for (const s of n.querySelectorAll('script')) off(s); };
+  const self = (n) => { if (n) { off(n); if (n.nodeType !== 1) off(n.parentNode); } };
   new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) sweep(n); })
     .observe(document, { childList: true, subtree: true });
-  const wrap = (proto, names) => {
+  const define = (proto, name, make) => {
+    const d = proto && Object.getOwnPropertyDescriptor(proto, name);
+    if (d) Object.defineProperty(proto, name, make(d));
+  };
+  const wrap = (proto, names, target = (t) => t) => {
     for (const name of names) {
-      const original = proto[name];
-      if (typeof original !== 'function') continue;
-      Object.defineProperty(proto, name, { configurable: true, writable: true, value: function (...args) { for (const a of args) sweep(a); return original.apply(this, args); } });
+      define(proto, name, (d) => (typeof d.value !== 'function' ? d : { ...d, value: function (...args) {
+        self(target(this));
+        for (const a of args) sweep(a);
+        return d.value.apply(this, args);
+      } }));
     }
   };
-  wrap(Node.prototype, ['appendChild', 'insertBefore', 'replaceChild']);
-  wrap(Element.prototype, ['append', 'prepend', 'before', 'after', 'replaceWith', 'insertAdjacentElement']);
-  wrap(Document.prototype, ['append', 'prepend']);
-  wrap(DocumentFragment.prototype, ['append', 'prepend']);
+  const setter = (proto, names) => {
+    for (const name of names) {
+      define(proto, name, (d) => (typeof d.set !== 'function' ? d : { ...d, set: function (v) { self(this); return d.set.call(this, v); } }));
+    }
+  };
+  wrap(Node.prototype, ['appendChild', 'insertBefore', 'replaceChild', 'moveBefore']);
+  wrap(Element.prototype, ['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren', 'insertAdjacentElement', 'insertAdjacentText', 'insertAdjacentHTML', 'setHTMLUnsafe']);
+  wrap(Document.prototype, ['append', 'prepend', 'replaceChildren']);
+  wrap(DocumentFragment.prototype, ['append', 'prepend', 'replaceChildren']);
+  wrap(CharacterData.prototype, ['appendData', 'insertData', 'replaceData', 'before', 'after', 'replaceWith']);
+  wrap(Range.prototype, ['insertNode', 'surroundContents'], (r) => r.startContainer);
+  setter(Node.prototype, ['textContent', 'nodeValue']);
+  setter(Element.prototype, ['innerHTML']);
+  setter(HTMLElement.prototype, ['innerText', 'outerText']);
+  setter(HTMLScriptElement.prototype, ['text']);
+  setter(CharacterData.prototype, ['data']);
 })();`;
 
 /**

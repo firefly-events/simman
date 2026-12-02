@@ -25,7 +25,8 @@
  *
  *   Primitive: { act: Act, args: object }
  *   Act: "goto" | "fill" | "tapRole" | "tapText" | "wait" | "capture"
- *     (capture args: { name, width?, height? } — a full-page PNG into opts.capturesDir)
+ *     (capture args: { name, width?, height?, viewport? } — a PNG into opts.capturesDir: full-page,
+ *      or the visible viewport only with viewport: true)
  *   TruthSignal (object form — preferred):
  *     { kind: "network",         match: string, method?: string }
  *     { kind: "element_enabled", selector?: string, role?: string, name?: string }
